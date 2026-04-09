@@ -1,0 +1,203 @@
+---
+title: "Architecture overview"
+description: "How Taiko Alethia's based rollup fits together — from monorepo packages to block lifecycle, L1/L2 interaction, and the bridge."
+---
+
+Taiko Alethia is a **based contestable rollup (BCR)** on Ethereum. Rather than relying on a dedicated sequencer, Ethereum L1 validators propose and sequence L2 blocks directly. A multi-tier proof system — combining SGX attestations and ZK proofs — then validates those blocks and finalizes state on L1.
+
+This page walks through the full system: the monorepo layout, each major component, and the complete lifecycle of a block from proposal to finalization.
+
+## Monorepo package structure
+
+The `taikoxyz/taiko-mono` repository is a pnpm workspace. All protocol logic, client software, and frontends live together in `packages/`.
+
+<CardGroup cols={2}>
+  <Card title="protocol" icon="file-code" href="/contracts/inbox">
+    Core Taiko BCR smart contracts (Solidity + Foundry). Contains the `Inbox` rollup contract, `ShastaAnchor` L2 contract, Bridge, BondManager, and all related interfaces. Split between L1 and L2 contract sets.
+  </Card>
+  <Card title="taiko-client" icon="golang" href="/node/driver">
+    The primary Taiko Alethia node implementation in Go. Provides three sub-commands: `driver` (syncs L2 chain), `proposer` (submits block proposals to L1), and `prover` (generates and submits proofs).
+  </Card>
+  <Card title="taiko-client-rs" icon="rust" href="/node/driver">
+    A Rust implementation of the Taiko Alethia client for the Shasta fork and beyond. Mirrors the Go client's driver and proposer roles and adds a `preconfirmation-driver` with P2P integration.
+  </Card>
+  <Card title="relayer" icon="arrow-right-left" href="/node/relayer">
+    Go service that watches bridge events on both L1 and L2 and relays cross-chain messages. Runs an `indexer` and a `processor` sub-command backed by MySQL and RabbitMQ.
+  </Card>
+  <Card title="eventindexer" icon="magnifying-glass" href="/node/event-indexer">
+    Go service that indexes protocol events (proposals, proofs, bridge messages) into a queryable database for frontends and analytics.
+  </Card>
+  <Card title="bridge-ui" icon="browser" href="/concepts/bridging">
+    SvelteKit frontend for the Taiko bridge. Lets users transfer ETH and ERC-20/721/1155 tokens between L1 and L2.
+  </Card>
+</CardGroup>
+
+### Supporting packages
+
+| Package | Language | Purpose |
+| --- | --- | --- |
+| `balance-monitor` | Go | Monitors ETH and token balances on L1/L2 operator addresses |
+| `ejector` | Go | Preconfirmation ejector service for operators experiencing issues |
+| `supplementary-contracts` | Solidity | Contracts outside the core BCR protocol (e.g., token utilities) |
+| `nfts` | Solidity/TS | NFT smart contracts and related utilities |
+| `fork-diff` | TypeScript | Renders a diff of Taiko's fork from upstream `go-ethereum` |
+| `ui-lib` | TypeScript | Shared UI component library used across frontends |
+
+<Note>
+The `main` branch is under active development. For the latest stable Shasta fork contracts, use the [`taiko-alethia-protocol-v3.0.0`](https://github.com/taikoxyz/taiko-mono/tree/taiko-alethia-protocol-v3.0.0) branch.
+</Note>
+
+## Key components in depth
+
+### Protocol smart contracts
+
+The `protocol` package contains two sets of contracts compiled and tested independently.
+
+**L1 contracts** are deployed on Ethereum mainnet or a testnet (e.g., Hoodi). The central contract is `Inbox.sol` — it handles:
+- Accepting block proposals from proposers (`propose`)
+- Accepting validity proofs from provers (`prove`)
+- Finalizing (previously called verifying) blocks once their proofs are sound
+
+The contracts follow a UUPS upgradeable pattern with OpenZeppelin proxies. Cross-contract discovery uses an `AddressManager` and `AddressResolver` pattern — each contract looks up peers by `(chainId, domainName)` key rather than hardcoded addresses.
+
+**L2 contracts** are pre-deployed into the genesis block of the Taiko L2 chain. The key L2 contract is `ShastaAnchor.sol`, which:
+- Receives the mandatory anchor transaction (`anchorV4`) as the first transaction of every L2 block
+- Synchronizes L1 checkpoint data (block hash, state root) into L2 storage
+- Manages liveness bonds for the proposer
+
+<Tip>
+Every L2 block begins with a privileged system transaction that calls `anchorV4` on the `ShastaAnchor` contract. This is how L1 state (block hashes, state roots) flows into L2 and is made available to smart contracts running on Taiko.
+</Tip>
+
+### taiko-client (Go)
+
+The Go client at `packages/taiko-client` is the reference implementation of the Taiko node. It exposes three sub-commands:
+
+| Sub-command | Role |
+| --- | --- |
+| `driver` | Subscribes to the `Proposed` event on L1, derives L2 blocks from blobs/calldata, and drives the L2 execution engine (`taiko-geth`) via the Engine API |
+| `proposer` | Fetches pending L2 transactions, packages them into a proposal, publishes blob data, and calls `Inbox.propose` on L1 |
+| `prover` | Monitors newly proposed blocks, generates SGX or ZK proofs, and submits them via `Inbox.prove` on L1 |
+
+The `bindings/` directory contains auto-generated Go contract bindings kept in sync with the Solidity ABIs via `make gen_bindings`.
+
+### taiko-client-rs (Rust)
+
+The Rust client at `packages/taiko-client-rs` is a second implementation targeting the Shasta fork. Its crate structure mirrors the Go layout:
+
+| Crate | Purpose |
+| --- | --- |
+| `crates/driver` | Block derivation and L2 sync (proposal derivation, reorg handling) |
+| `crates/preconfirmation-driver` | Preconfirmation-aware driver with P2P gossip integration |
+| `crates/proposer` | Submits block proposals to L1 |
+| `crates/protocol` | Shared protocol types and data structures |
+| `crates/rpc` | RPC client utilities for L1/L2 node communication |
+| `crates/bindings` | Auto-generated Rust contract bindings (do not edit manually) |
+
+Requires Rust 1.88+ and uses `cargo nextest` for tests, which are run inside Docker against a live L1/L2 devnet.
+
+### Relayer
+
+The relayer at `packages/relayer` watches both chains for bridge events and propagates cross-chain messages automatically. Users can bridge without manually relaying, but the relayer service handles the majority of production traffic.
+
+It runs two sub-commands:
+- **indexer** — scans L1 and L2 for `MessageSent` and `MessageStatusChanged` events, stores them in MySQL
+- **processor** — dequeues messages from RabbitMQ, generates Merkle proofs, and calls `Bridge.processMessage` on the destination chain
+
+The relayer exposes a REST API at `/events` for frontends to query bridge message status by address, chain ID, and message hash.
+
+## How L1 and L2 interact
+
+Taiko's based rollup architecture creates a tight feedback loop between Ethereum L1 and Taiko L2.
+
+```
+Ethereum L1                         Taiko L2
+─────────────────────               ───────────────────
+Inbox.sol                           taiko-geth (EVM)
+  ├─ propose()  ◄───────────────── proposer (taiko-client)
+  ├─ prove()    ◄───────────────── prover   (taiko-client)
+  └─ finalize() ◄─── auto-triggered
+                                    ShastaAnchor.sol
+                                      └─ anchorV4() ◄── driver (per block)
+```
+
+**Sequencing flows upward:** The proposer reads pending L2 transactions, packages them into blob data, and calls `Inbox.propose` on L1. L1 is the canonical ordering layer — block sequence is determined by L1 block ordering, not a separate sequencer.
+
+**Derivation flows downward:** The driver watches for `Proposed` events on L1, fetches blob data, decodes and validates the block manifest, then feeds the resulting block to `taiko-geth` via the Engine API.
+
+**State sync happens in-block:** The very first transaction of every L2 block calls `ShastaAnchor.anchorV4` with the L1 anchor block number, hash, and state root. This makes the L1 state available to L2 contracts via `checkpointStore`.
+
+## Block lifecycle: proposal to finalization
+
+<Steps>
+  <Step title="Proposer packages an L2 block">
+    The `proposer` sub-command of `taiko-client` (Go or Rust) reads pending transactions from the L2 mempool. It encodes them into a `DerivationSourceManifest` struct, applies ZLIB compression, and publishes the result as EIP-4844 blob data to Ethereum. The proposer must maintain a minimum bond in the `Inbox` contract or the proposal is rejected.
+  </Step>
+  <Step title="Inbox.propose is called on L1">
+    The proposer calls `Inbox.propose(blobReference, numForcedInclusions)` on L1. The `Inbox` contract:
+    - Validates the proposer's bond balance
+    - Dequeues any due forced-inclusion transactions (up to 10 per proposal)
+    - Emits a `Proposed` event containing the proposal ID, proposer address, parent proposal hash, blob slice references, and timing metadata
+  </Step>
+  <Step title="Driver derives the L2 block">
+    The `driver` sub-command subscribes to `Proposed` events. For each event it:
+    1. Fetches the blob data from the Ethereum consensus layer
+    2. Decompresses and RLP-decodes the `DerivationSourceManifest`
+    3. Validates timestamps, anchor block numbers, and gas limits against protocol constants
+    4. Constructs the canonical block metadata and header fields
+    5. Submits the block to `taiko-geth` via the Engine API, which executes transactions and produces the L2 state root
+  </Step>
+  <Step title="Anchor transaction executes">
+    As the very first transaction in every L2 block, the driver injects a call to `ShastaAnchor.anchorV4(anchorBlockNumber, anchorBlockHash, anchorStateRoot)`. This transaction is signed by the protocol's golden-touch address, carries a fixed gas limit of 1,000,000, and is free (zero fee). It persists the L1 checkpoint into L2 storage.
+  </Step>
+  <Step title="Prover generates a proof">
+    The `prover` sub-command monitors `Proposed` events and races to prove new blocks. The proof system has multiple tiers:
+    - **Tier 1 (optimistic)**: An assertion with a validity bond — contestable with no ZK proof required
+    - **Tier 2 (SGX)**: A Trusted Execution Environment attestation proving correct execution
+    - **Tier 3+ (ZK)**: A full ZK proof (e.g., RISC Zero or SP1) proving the EVM state transition
+
+    The prover calls `Inbox.prove(transition)` on L1 with the parent hash, block hash, and state root for the proposed block.
+  </Step>
+  <Step title="Contest window and escalation">
+    Any party can contest a proof during the contest window by posting a contest bond. A contest signals that the submitted proof is incorrect and opens the transition to re-proving at a higher tier. The liveness bond and validity bond mechanics incentivize timely, correct proofs and punish dishonest contesters. For details, see [Contestable validity proofs](/concepts/contestable-validity).
+  </Step>
+  <Step title="Block is finalized">
+    Once a proof clears its contest window without being successfully challenged, the `Inbox` finalizes the block. The L2 state root is committed on L1 as canonical. Provers and proposers can then withdraw their bonds plus earned fees.
+  </Step>
+</Steps>
+
+<Note>
+The Shasta fork uses the term **finalization** instead of verification to describe the state where a proposal's post-state is confirmed as canonical. The term **proposal** replaces the older term _batch_.
+</Note>
+
+## Deployment model
+
+Taiko's contracts are deployed in two phases:
+
+1. **L2 genesis**: A `genesis.json` is generated that pre-deploys L2 contracts (including `ShastaAnchor`) into block 0. This genesis block is used to initialize `taiko-geth`.
+2. **L1 deployment**: The `DeployProtocolOnL1.s.sol` Foundry script deploys the full L1 contract suite, taking as input the deployed L2 contract addresses and the genesis block hash. This wires L1 and L2 together from the start.
+
+The deployment script is located at `packages/protocol/script/layer1/based/DeployProtocolOnL1.s.sol`.
+
+## Further reading
+
+<CardGroup cols={2}>
+  <Card title="Based rollup" icon="link" href="/concepts/based-rollup">
+    How L1 validators sequence L2 blocks and why this eliminates sequencer risk.
+  </Card>
+  <Card title="Block derivation" icon="layers" href="/concepts/block-derivation">
+    Detailed specification of how blocks are reconstructed from on-chain proposals in the Shasta fork.
+  </Card>
+  <Card title="Proof system" icon="shield" href="/concepts/proof-system">
+    Multi-tier proof architecture with SGX attestations and ZK validity proofs.
+  </Card>
+  <Card title="Contestable validity" icon="scale-balanced" href="/concepts/contestable-validity">
+    How liveness bonds, validity bonds, and contest bonds keep provers and contesters economically honest.
+  </Card>
+  <Card title="Bridging" icon="bridge" href="/concepts/bridging">
+    Cross-chain signal service, Merkle proof verification, and the relayer service.
+  </Card>
+  <Card title="Smart contracts" icon="file-code" href="/contracts/inbox">
+    Inbox, BondManager, Bridge, and L2 Anchor contract reference.
+  </Card>
+</CardGroup>

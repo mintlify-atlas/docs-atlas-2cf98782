@@ -1,0 +1,168 @@
+---
+title: "Contestable validity"
+description: "How Taiko's contestable validity rollup model works — liveness bonds, validity bonds, contest bonds, and the multi-tier escalation process."
+---
+
+Taiko implements a **contestable validity rollup** model. Provers don't just submit proofs — they put economic skin in the game. Any submitted proof can be challenged, triggering re-proving at a higher tier. Bond mechanics create incentives for honest proving and make collusion expensive.
+
+## Terminology
+
+- **Transition**: A specific state change for a block, identified by its parent hash. A block has exactly one transition per parent hash, but the transition's block hash may change over time as new proofs arrive.
+- **First transition**: The transition with ID = 1. It is reserved for the block's assigned prover during the proving window.
+- **Liveness bond**: Bond posted by the block's assigned prover as a commitment to prove the first transition within the proving window.
+- **Validity bond**: Bond posted by the actual prover of a proof, staking that the proof is correct and the prover is ready to withstand a contest.
+- **Contest bond**: Bond posted by a contester who believes a submitted proof is wrong.
+
+## Bond management
+
+Bonds are managed by the `IBondManager` contract on L1. Proposers and provers deposit ERC-20 tokens, which are held optimistically (proposing only checks balances; it does not debit them). Balances only change when slashing or settlement occurs.
+
+```solidity
+/// @notice Deposits bond tokens for the caller.
+function deposit(uint64 _amount) external;
+
+/// @notice Requests to start the withdrawal process.
+/// @dev Account cannot perform bond-restricted actions after requesting withdrawal.
+function requestWithdrawal() external;
+
+/// @notice Gets the bond state of an address.
+function getBond(address _address) external view returns (Bond memory bond_);
+```
+
+<Note>
+  Withdrawals are subject to a delay (`withdrawalDelay`) so outstanding bond operations can be
+  resolved. An account that has requested withdrawal cannot propose new blocks.
+</Note>
+
+## The first transition and proving window
+
+The first transition of a block is reserved exclusively for the block's **assigned prover** during the proving window. Exclusivity is conditional:
+
+- If the assigned prover submits proof within the proving window → they retain their fee and validity bond rights
+- If the assigned prover misses the deadline → the transition becomes **open**, the assigned prover loses the right to prove it, and their liveness bond is partially slashed
+
+For transitions other than the first, there is no proving window — the fastest prover wins. The assigned prover is **not** allowed to prove any transition except the first.
+
+## Proof tiers
+
+Each proof tier has two associated values:
+
+| Tier | Description | Validity bond | Contest bond |
+|---|---|---|---|
+| Tier 1 (optimistic) | Optimistic assertion, no cryptographic proof | Small | Equal to validity bond |
+| Tier N (SGX / ZK) | Hardware attestation or ZK proof | Larger | Larger than lower-tier validity bond |
+
+Contest bond sizes scale with tier. Contesting a high-tier proof asserts that a supposedly secure tier contains a major flaw — the bond must reflect that gravity.
+
+<Info>
+  For the optimistic tier (tier 1), the contest bond equals the validity bond. This recognizes
+  the provisional nature of optimistic assertions and avoids excessive discouragement or
+  encouragement of contests.
+</Info>
+
+## How contests work
+
+When a prover submits a tier-N proof, they deposit a tier-N validity bond. A contester who believes the proof is wrong deposits the tier-N contest bond. This triggers re-proving at a higher tier.
+
+<Steps>
+  <Step title="Initial proof submitted">
+    A prover submits a tier-N proof with a tier-N validity bond. The transition is now live but
+    contestable.
+  </Step>
+  <Step title="Contest filed">
+    A contester files a contest by depositing the tier-N contest bond. The transition is now
+    eligible to be re-proven at tier N+1 or higher.
+  </Step>
+  <Step title="Re-proving">
+    A new prover (or the original prover) submits a higher-tier proof. They choose which tier
+    to use — it doesn't have to be exactly tier N+1. Lower is generally more efficient.
+  </Step>
+  <Step title="Bond settlement">
+    Bond distribution depends on whether the new proof upholds or overturns the original proof.
+  </Step>
+</Steps>
+
+## The Alice / Bob / Cindy example
+
+This example illustrates the bond mechanics when a proof is contested and then re-proved.
+
+Alice proves a transition with a **$10,000 validity bond**. Bob contests it with a **$20,000 contest bond**. Cindy then re-proves the transition with a **$5,000 validity bond**.
+
+<Tabs>
+  <Tab title="Cindy upholds Alice">
+    Bob's contest is wrong. The distribution is:
+
+    | Party | Outcome |
+    |---|---|
+    | Alice | Receives **$15,000** (= $10,000 original bond + $20,000 × ¼ reward from Bob) |
+    | Bob | Loses entire **$20,000** contest bond |
+    | Cindy | Receives **$5,000** (= $20,000 × ¼) and deposits a fresh **$5,000** validity bond |
+
+    Cindy becomes the new prover. Her total stake in the transition is $5,000 (fresh bond) + $5,000 (reward already credited) = $10,000.
+  </Tab>
+  <Tab title="Bob's contest stands">
+    Alice's original proof was wrong. The distribution is:
+
+    | Party | Outcome |
+    |---|---|
+    | Alice | Loses entire **$10,000** validity bond |
+    | Bob | Receives **$22,500** (= $20,000 original bond + $10,000 × ¼ reward from Alice) |
+    | Cindy | Receives **$2,500** (= $10,000 × ¼) and deposits a fresh **$5,000** validity bond |
+
+    Cindy becomes the new prover. Her total stake in the transition is $5,000 (fresh bond) + $2,500 (reward already credited) = $7,500.
+  </Tab>
+</Tabs>
+
+In both cases, **a portion of the losing party's bond is burned** — not fully redistributed. This burning prevents collusion: even if Alice, Bob, and Cindy coordinate, they cannot avoid a meaningful cost.
+
+## Erasing proving history
+
+When a higher-tier proof replaces a lower-tier proof, the transition's history is effectively **reset**. Consider:
+
+- Transition A: proved at tier 2, contested, then re-proved at tier 4
+- Transition B: proved directly at tier 4
+
+Both transitions end up with identical bonds. There is no attribute in either that marks it as inherently riskier. A superior-tier proof "erases" the prior proving history and makes the transition equivalent to one proved directly at that tier.
+
+This design simplifies implementation — the contract does not need to track full proving history for bond calculations.
+
+## Prover fees
+
+Prover assignment is a **social contract** between a proposer and a prover, established off-chain before a block is proposed. The assignment explicitly specifies the fee for each acceptable tier.
+
+<Info>
+  The prover fee applies **only to the first proof of the first transition**. For all other
+  transitions, the prover is compensated from a portion of the assigned prover's liveness bond
+  if their transition is eventually used for block verification. This liveness bond should be
+  substantially larger than the first-transition fee.
+</Info>
+
+## Bond struct reference
+
+```solidity
+struct Bond {
+    /// @notice The bond balance in gwei.
+    uint64 balance;
+    /// @notice The timestamp when the withdrawal was requested.
+    /// @dev 0 = active, >0 = withdrawal requested timestamp
+    uint48 withdrawalRequestedAt;
+}
+```
+
+Bond events emitted by `IBondManager`:
+
+- `BondDeposited(depositor, recipient, amount)` — bond credited to an account
+- `BondWithdrawn(account, amount)` — bond withdrawn after delay
+- `WithdrawalRequested(account, withdrawableAt)` — withdrawal process started
+- `LivenessBondSettled(payer, payee, livenessBond, credited, slashed)` — late-proof bond settlement
+
+## Related concepts
+
+<CardGroup cols={2}>
+  <Card title="Proof system" icon="shield-check" href="/concepts/proof-system">
+    Proof tiers, submission mechanics, and proving windows in detail.
+  </Card>
+  <Card title="Based rollup" icon="link" href="/concepts/based-rollup">
+    How proposers commit to liveness bonds when submitting proposals.
+  </Card>
+</CardGroup>

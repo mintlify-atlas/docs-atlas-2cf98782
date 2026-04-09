@@ -1,0 +1,220 @@
+---
+title: "Proposer"
+description: "The proposer collects pending L2 transactions, packages them into blob-encoded proposals, and submits them to the L1 Inbox contract."
+---
+
+The proposer is the component that drives L2 block production. It periodically collects pending transactions from the L2 mempool, packages them into a `DerivationSourceManifest` encoded as an EIP-4844 blob, and submits a proposal transaction to the L1 `Inbox` contract. The L1 block that includes the proposal transaction determines the canonical ordering of L2 blocks.
+
+In Taiko's based rollup model, proposers are Ethereum validators (or whitelisted operators during the preconfirmation phase). Any address holding a valid operator slot can propose — there is no permissioned sequencer.
+
+## How the proposer works
+
+<Steps>
+  <Step title="Wait for sync">
+    Before proposing, the proposer waits for the L2 execution engine to be fully synced. This prevents submitting proposals that are based on stale state.
+  </Step>
+  <Step title="Check eligibility">
+    If the preconfirmation whitelist is active, the proposer checks whether its address is the current epoch's operator. If not, it skips the epoch and waits for the next one.
+  </Step>
+  <Step title="Fetch pending transactions">
+    The proposer calls the L2 node's `txpool_content` API to retrieve pending transactions. It filters by minimum tip (`--epoch.minTip`) and packages up to `--txPool.maxTxListsPerEpoch` transaction lists per epoch.
+  </Step>
+  <Step title="Build the proposal">
+    Transaction lists are RLP-encoded into a `DerivationSourceManifest` and packed into an EIP-4844 blob. The proposer's transaction builder wraps this into an `Inbox.propose` call.
+  </Step>
+  <Step title="Submit to L1">
+    The proposal transaction is sent to L1 via the transaction manager, which handles fee bumping, resubmission, and confirmation tracking. A private mempool endpoint (`--l1.private`) can be used to avoid front-running.
+  </Step>
+</Steps>
+
+<Info>
+  The proposer logs `📝 Propose inbox proposal succeeded` on each successful submission, including
+  the number of blocks and transactions in the proposal.
+</Info>
+
+## Starting the proposer
+
+<Tabs>
+  <Tab title="Go">
+    Build and run the Go client:
+
+    ```bash
+    # Build
+    make build -C packages/taiko-client
+
+    # Run
+    ./bin/taiko-client proposer \
+      --l1.ws wss://l1-node:8546 \
+      --l2.ws ws://l2-engine:8546 \
+      --l2.auth http://l2-engine:8551 \
+      --jwtSecret /path/to/jwt.hex \
+      --inbox 0xYourInboxAddress \
+      --taikoAnchor 0xYourAnchorAddress \
+      --l1.proposerPrivKey 0xYourPrivateKey \
+      --l2.suggestedFeeRecipient 0xYourFeeRecipient \
+      --epoch.interval 12s
+    ```
+  </Tab>
+  <Tab title="Rust">
+    Build and run the Rust client:
+
+    ```bash
+    # Build
+    cargo build --release -p taiko-client
+
+    # Run
+    ./target/release/taiko-client proposer \
+      --l1.ws ws://l1-node:8546 \
+      --l2.http http://l2-engine:8545 \
+      --l2.auth http://l2-engine:8551 \
+      --jwt.secret /path/to/jwt.hex \
+      --shasta.inbox 0xYourInboxAddress \
+      --l1.proposerPrivKey 0xYourPrivateKey \
+      --l2.suggestedFeeRecipient 0xYourFeeRecipient \
+      --propose.interval 12
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+  The proposer private key (`--l1.proposerPrivKey`) must never be committed to source control or
+  exposed in logs. Use environment variables (`L1_PROPOSER_PRIV_KEY`) or a secrets manager in
+  production deployments.
+</Warning>
+
+## Configuration flags
+
+### Required flags (Go client)
+
+<ParamField path="--l1.ws" type="string" required>
+  WebSocket RPC endpoint of an L1 Ethereum node. Environment variable: `L1_WS`.
+</ParamField>
+
+<ParamField path="--l2.ws" type="string" required>
+  WebSocket RPC endpoint of the L2 taiko-geth execution engine. Environment variable: `L2_WS`.
+</ParamField>
+
+<ParamField path="--l2.auth" type="string" required>
+  Authenticated HTTP RPC endpoint of the L2 taiko-geth execution engine (Engine API). Environment variable: `L2_AUTH`.
+</ParamField>
+
+<ParamField path="--jwtSecret" type="string" required>
+  Path to a JWT secret file for authenticating with the L2 Engine API endpoint. Environment variable: `JWT_SECRET`.
+</ParamField>
+
+<ParamField path="--inbox" type="string" required>
+  Address of the L1 `Inbox` contract. Environment variable: `INBOX`.
+</ParamField>
+
+<ParamField path="--taikoAnchor" type="string" required>
+  Address of the `TaikoAnchor` contract on L2. Environment variable: `TAIKO_ANCHOR`.
+</ParamField>
+
+<ParamField path="--l1.proposerPrivKey" type="string" required>
+  Hex-encoded private key of the L1 account that sends proposal transactions. Environment variable: `L1_PROPOSER_PRIV_KEY`.
+</ParamField>
+
+<ParamField path="--l2.suggestedFeeRecipient" type="string" required>
+  Ethereum address to receive L2 transaction fees for proposed blocks. Environment variable: `L2_SUGGESTED_FEE_RECIPIENT`.
+</ParamField>
+
+### Proposing epoch flags
+
+<ParamField path="--epoch.interval" type="duration" default="0">
+  Fixed time interval between proposing epochs. When `0`, the proposer uses a random interval between 12–120 seconds to reduce L1 contention. Environment variable: `EPOCH_INTERVAL`.
+</ParamField>
+
+<ParamField path="--epoch.minTip" type="float64" default="0">
+  Minimum tip in GWei a transaction must have to be included in a proposal. Transactions below this threshold are filtered out. Environment variable: `EPOCH_MIN_TIP`.
+</ParamField>
+
+<ParamField path="--epoch.minProposingInterval" type="duration" default="0">
+  If set, the proposer will submit an empty block proposal when this much time has passed since the last proposal, even if the mempool is empty. Useful for liveness. Environment variable: `EPOCH_MIN_PROPOSING_INTERNAL`.
+</ParamField>
+
+<ParamField path="--epoch.allowZeroTipInterval" type="uint64" default="0">
+  If set, every N epochs the proposer is allowed to include zero-tip transactions once, regardless of `--epoch.minTip`. Environment variable: `EPOCH_ALLOW_ZERO_TIP_INTERVAL`.
+</ParamField>
+
+<ParamField path="--txPool.maxTxListsPerEpoch" type="uint64" default="1">
+  Maximum number of transaction lists (blobs) to submit in a single proposal epoch. Maximum allowed by the protocol is 6 (the EIP-4844 blob limit per transaction). Environment variable: `TX_POOL_MAX_TX_LISTS_PER_EPOCH`.
+</ParamField>
+
+### Transaction manager flags
+
+<ParamField path="--tx.gasLimit" type="uint64" default="0">
+  Gas limit for proposal transactions. When `0`, gas is estimated automatically. Environment variable: `TX_GAS_LIMIT`.
+</ParamField>
+
+<ParamField path="--tx.feeLimitMultiplier" type="uint64" default="10">
+  Multiplier applied to fee suggestions to cap maximum fee increases during resubmission. Environment variable: `TX_FEE_LIMIT_MULTIPLIER`.
+</ParamField>
+
+<ParamField path="--tx.minTipCap" type="float64" default="1.0">
+  Minimum priority fee (tip) in GWei for proposal transactions. Environment variable: `TX_MIN_TIP_CAP`.
+</ParamField>
+
+<ParamField path="--tx.resubmissionTimeout" type="duration" default="48s">
+  How long to wait before resubmitting an unconfirmed proposal transaction with a higher fee. Environment variable: `TX_RESUBMISSION_TIMEOUT`.
+</ParamField>
+
+<ParamField path="--l1.private" type="string">
+  RPC endpoint of an L1 node with a private mempool. When set, a second transaction manager sends proposals through the private mempool to reduce front-running risk. Environment variable: `L1_PRIVATE`.
+</ParamField>
+
+### Common flags
+
+<ParamField path="--verbosity" type="int" default="3">
+  Log verbosity level: `0`=silent, `1`=error, `2`=warn, `3`=info, `4`=debug, `5`=detail. Environment variable: `VERBOSITY`.
+</ParamField>
+
+<ParamField path="--metrics" type="boolean" default="false">
+  Enable the Prometheus metrics server. Environment variable: `METRICS`.
+</ParamField>
+
+<ParamField path="--metrics.port" type="int" default="6060">
+  Port for the Prometheus metrics server. Environment variable: `METRICS_PORT`.
+</ParamField>
+
+<ParamField path="--rpc.timeout" type="duration" default="12s">
+  Timeout for RPC calls. Environment variable: `RPC_TIMEOUT`.
+</ParamField>
+
+## Example: propose with a minimum tip filter
+
+```bash
+./bin/taiko-client proposer \
+  --l1.ws wss://l1-node:8546 \
+  --l2.ws ws://l2-engine:8546 \
+  --l2.auth http://l2-engine:8551 \
+  --jwtSecret /secrets/jwt.hex \
+  --inbox 0xYourInboxAddress \
+  --taikoAnchor 0xYourAnchorAddress \
+  --l1.proposerPrivKey "${L1_PROPOSER_PRIV_KEY}" \
+  --l2.suggestedFeeRecipient 0xYourFeeRecipient \
+  --epoch.interval 12s \
+  --epoch.minTip 0.1 \
+  --epoch.minProposingInterval 60s \
+  --txPool.maxTxListsPerEpoch 3 \
+  --metrics
+```
+
+## Eligibility and the preconfirmation whitelist
+
+During the preconfirmation phase, only the designated epoch operator can successfully call `Inbox.propose`. The proposer reads the current operator from the `PreconfWhitelist` contract at the start of each epoch. If the proposer address does not match the current operator, it logs a skip message and waits for the next epoch.
+
+<Note>
+  After the preconfirmation phase ends, the proposer check becomes permissionless — any address can
+  propose. The `--l1.proposerPrivKey` account only needs enough ETH to cover L1 gas costs.
+</Note>
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Driver" icon="rotate-cw" href="/node/driver">
+    Synchronize the L2 execution engine with L1 proposals.
+  </Card>
+  <Card title="Prover" icon="shield-check" href="/node/prover">
+    Generate cryptographic proofs for proposed L2 blocks.
+  </Card>
+</CardGroup>

@@ -1,0 +1,211 @@
+---
+title: "Driver"
+description: "The driver synchronizes the L2 execution engine with the L1 Inbox contract by deriving and applying L2 blocks from on-chain proposals."
+---
+
+The driver is the core synchronization component of a Taiko node. It watches the L1 `Inbox` contract for new block proposals, derives the corresponding L2 blocks from proposal data (stored as EIP-4844 blobs), and applies them to the local L2 execution engine via the Engine API.
+
+Without a running driver, the L2 execution engine cannot follow the canonical chain. Every Taiko node — whether it proposes blocks or generates proofs — must run a driver.
+
+## How the driver works
+
+<Steps>
+  <Step title="Subscribe to L1 head events">
+    The driver opens a WebSocket connection to the L1 node and subscribes to new block headers. Each new L1 head triggers a sync cycle.
+  </Step>
+  <Step title="Scan for Proposed events">
+    Starting from its last known L1 cursor, the driver scans `Inbox.ClientProposed` events up to the current L1 head to find all new block proposals.
+  </Step>
+  <Step title="Derive L2 blocks">
+    For each proposal, the driver fetches the blob sidecar from the L1 beacon node (or a fallback blob server), decodes the `DerivationSourceManifest`, and reconstructs the ordered list of L2 transactions.
+  </Step>
+  <Step title="Apply blocks to the execution engine">
+    The derived blocks are submitted to the L2 execution engine via the authenticated Engine API (`engine_newPayload` / `engine_forkchoiceUpdated`). The driver tracks the forkchoice state and updates the safe and finalized heads as proposals are proved.
+  </Step>
+</Steps>
+
+<Note>
+  The driver reports protocol status every 30 seconds, including `lastFinalizedProposalId`,
+  `lastFinalizedTimestamp`, and `nextProposalID`. Watch the logs for the `📖 Protocol status` line.
+</Note>
+
+## P2P sync
+
+For faster initial sync, the driver supports peer-to-peer block propagation between L2 execution engines. When `--p2p.sync` is enabled, the driver attempts to sync blocks from peers before falling back to the slower proposal-by-proposal derivation path.
+
+<Warning>
+  P2P sync requires a checkpoint URL (`--p2p.checkPointSyncUrl`). Starting with `--p2p.sync` but no
+  checkpoint URL will cause the driver to fail at startup.
+</Warning>
+
+## Preconfirmation block server
+
+When a preconfirmation server port is configured, the driver exposes an HTTP API that the current epoch's preconfer uses to submit pre-confirmed L2 blocks. The driver validates incoming blocks, inserts them into the execution engine, and propagates them over the P2P network so other nodes receive them before the corresponding L1 proposal is finalized.
+
+## Starting the driver
+
+<Tabs>
+  <Tab title="Go">
+    Build and run the Go client:
+
+    ```bash
+    # Build
+    make build -C packages/taiko-client
+
+    # Run
+    ./bin/taiko-client driver \
+      --l1.ws wss://l1-node:8546 \
+      --l1.beacon http://l1-beacon:5052 \
+      --l2.ws ws://l2-engine:8546 \
+      --l2.auth http://l2-engine:8551 \
+      --jwtSecret /path/to/jwt.hex \
+      --inbox 0xYourInboxAddress \
+      --taikoAnchor 0xYourAnchorAddress \
+      --blob.server http://blob-sidecar-server:8080
+    ```
+  </Tab>
+  <Tab title="Rust">
+    Build and run the Rust client:
+
+    ```bash
+    # Build
+    cargo build --release -p taiko-client
+
+    # Run
+    ./target/release/taiko-client driver \
+      --l1.ws ws://l1-node:8546 \
+      --l1.beacon http://l1-beacon:5052 \
+      --l2.http http://l2-engine:8545 \
+      --l2.auth http://l2-engine:8551 \
+      --jwt.secret /path/to/jwt.hex \
+      --shasta.inbox 0xYourInboxAddress \
+      --blob.server http://blob-sidecar-server:8080
+    ```
+  </Tab>
+</Tabs>
+
+## Configuration flags
+
+### Required flags (Go client)
+
+<ParamField path="--l1.ws" type="string" required>
+  WebSocket RPC endpoint of an L1 Ethereum node. Environment variable: `L1_WS`.
+</ParamField>
+
+<ParamField path="--l1.beacon" type="string" required>
+  HTTP RPC endpoint of an L1 beacon node. Used to fetch blob sidecars. Environment variable: `L1_BEACON`.
+</ParamField>
+
+<ParamField path="--l2.ws" type="string" required>
+  WebSocket RPC endpoint of the L2 taiko-geth execution engine. Environment variable: `L2_WS`.
+</ParamField>
+
+<ParamField path="--l2.auth" type="string" required>
+  Authenticated HTTP RPC endpoint of the L2 taiko-geth execution engine (Engine API). Environment variable: `L2_AUTH`.
+</ParamField>
+
+<ParamField path="--jwtSecret" type="string" required>
+  Path to a JWT secret file for authenticating with the L2 Engine API endpoint. Environment variable: `JWT_SECRET`.
+</ParamField>
+
+<ParamField path="--inbox" type="string" required>
+  Address of the L1 `Inbox` contract. Environment variable: `INBOX`.
+</ParamField>
+
+<ParamField path="--taikoAnchor" type="string" required>
+  Address of the `TaikoAnchor` contract on L2. Environment variable: `TAIKO_ANCHOR`.
+</ParamField>
+
+### Blob data source (one required)
+
+<ParamField path="--blob.server" type="string">
+  HTTP endpoint of a blob sidecar storage server, or an Anvil RPC endpoint. Used as a fallback when the beacon node does not retain old blobs. Environment variable: `BLOB_SERVER`.
+</ParamField>
+
+### P2P sync flags
+
+<ParamField path="--p2p.sync" type="boolean" default="false">
+  Enable P2P syncing between L2 execution engines for faster initial sync. Requires `--p2p.checkPointSyncUrl`. Environment variable: `P2P_SYNC`.
+</ParamField>
+
+<ParamField path="--p2p.checkPointSyncUrl" type="string">
+  HTTP RPC endpoint of another already-synced L2 execution engine node used as a sync checkpoint. Required when `--p2p.sync` is set. Environment variable: `P2P_CHECK_POINT_SYNC_URL`.
+</ParamField>
+
+<ParamField path="--p2p.syncTimeout" type="duration" default="1h">
+  How long to wait for P2P sync to make progress before falling back to sequential block insertion. Environment variable: `P2P_SYNC_TIMEOUT`.
+</ParamField>
+
+### Preconfirmation server flags
+
+<ParamField path="--preconfirmation.serverPort" type="uint64" default="0">
+  Port for the preconfirmation block server HTTP API. Set to `0` to disable. Environment variable: `PRECONFIRMATION_SERVER_PORT`.
+</ParamField>
+
+<ParamField path="--preconfirmation.jwtSecret" type="string">
+  Path to a JWT secret file for the preconfirmation block server. Environment variable: `PRECONFIRMATION_SERVER_JWT_SECRET`.
+</ParamField>
+
+<ParamField path="--preconfirmation.corsOrigins" type="string" default="*">
+  CORS origins setting for the preconfirmation block server. Environment variable: `PRECONFIRMATION_SERVER_CORS_ORIGINS`.
+</ParamField>
+
+<ParamField path="--preconfirmation.handoverSkipSlots" type="uint64" default="8">
+  Number of slots to reserve at the end of each epoch for sequencer handover. Environment variable: `PRECONFIRMATION_HANDOVER_SKIP_SLOTS`.
+</ParamField>
+
+### Common flags
+
+<ParamField path="--verbosity" type="int" default="3">
+  Log verbosity level: `0`=silent, `1`=error, `2`=warn, `3`=info, `4`=debug, `5`=detail. Environment variable: `VERBOSITY`.
+</ParamField>
+
+<ParamField path="--log.json" type="boolean" default="false">
+  Emit logs as JSON. Environment variable: `LOG_JSON`.
+</ParamField>
+
+<ParamField path="--metrics" type="boolean" default="false">
+  Enable the Prometheus metrics server. Environment variable: `METRICS`.
+</ParamField>
+
+<ParamField path="--metrics.port" type="int" default="6060">
+  Port for the Prometheus metrics server. Environment variable: `METRICS_PORT`.
+</ParamField>
+
+<ParamField path="--backoff.maxRetries" type="uint64" default="10">
+  Maximum number of retries on errors. Environment variable: `BACKOFF_MAX_RETRIES`.
+</ParamField>
+
+<ParamField path="--rpc.timeout" type="duration" default="12s">
+  Timeout for RPC calls. Environment variable: `RPC_TIMEOUT`.
+</ParamField>
+
+## Example: run with P2P sync enabled
+
+```bash
+./bin/taiko-client driver \
+  --l1.ws wss://l1-node:8546 \
+  --l1.beacon http://l1-beacon:5052 \
+  --l2.ws ws://l2-engine:8546 \
+  --l2.auth http://l2-engine:8551 \
+  --jwtSecret /secrets/jwt.hex \
+  --inbox 0xYourInboxAddress \
+  --taikoAnchor 0xYourAnchorAddress \
+  --blob.server http://blob-server:8080 \
+  --p2p.sync \
+  --p2p.checkPointSyncUrl http://trusted-node:8545 \
+  --p2p.syncTimeout 2h \
+  --metrics \
+  --verbosity 3
+```
+
+## Related
+
+<CardGroup cols={2}>
+  <Card title="Proposer" icon="pen-line" href="/node/proposer">
+    Submit L2 transaction batches to the L1 Inbox contract.
+  </Card>
+  <Card title="Prover" icon="shield-check" href="/node/prover">
+    Generate SGX or ZK proofs for proposed L2 blocks.
+  </Card>
+</CardGroup>

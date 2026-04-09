@@ -1,0 +1,183 @@
+---
+title: "Prerequisites"
+description: "Hardware, software, and network requirements for running a Taiko Alethia node."
+---
+
+## Hardware requirements
+
+The following are recommended minimums for each node role. More resources improve sync performance and proof throughput.
+
+| Component | Driver / Read-only | Proposer | Prover (SGX) |
+|---|---|---|---|
+| CPU | 4 cores | 4 cores | 8 cores (SGX-capable) |
+| RAM | 16 GB | 16 GB | 32 GB |
+| Storage | 500 GB SSD | 500 GB SSD | 500 GB SSD |
+| Network | 25 Mbit/s | 25 Mbit/s | 25 Mbit/s |
+
+<Note>
+SGX provers require a processor with Intel SGX support (SGX2 / DCAP). Check your CPU model before provisioning hardware for the prover role.
+</Note>
+
+## Software requirements
+
+### Go (taiko-client — Go implementation)
+
+The `Makefile` targets and CI use **Go 1.26**. The build sets `GOTOOLCHAIN=go1.26.0` for linting.
+
+```bash
+# Verify your Go version
+go version
+# go version go1.26.0 linux/amd64
+```
+
+CGO must be enabled for the BLST cryptographic library used by the client:
+
+```bash
+CGO_ENABLED=1
+```
+
+### Rust (taiko-client-rs — Rust implementation)
+
+The Rust client requires **Rust 1.88 or later**.
+
+```bash
+# Install or update via rustup
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup update stable
+
+# Verify
+rustc --version
+# rustc 1.88.0 (...)
+```
+
+Install `just` for the development workflow commands:
+
+```bash
+cargo install just
+```
+
+### Docker
+
+Docker is required to run integration tests. For production node operation it is not strictly necessary, but many operators use Docker Compose for deployment.
+
+```bash
+docker --version
+# Docker version 27.x.x
+```
+
+### pnpm
+
+`pnpm` is required to install monorepo-level toolchain dependencies before running integration tests.
+
+```bash
+# Install pnpm
+npm install -g pnpm
+
+# Bootstrap the monorepo (run from taiko-mono root)
+pnpm install
+```
+
+### make
+
+GNU Make is used to invoke build targets:
+
+```bash
+make --version
+```
+
+## Required infrastructure
+
+### L1 Ethereum node (WebSocket)
+
+All three sub-commands require a live L1 Ethereum node with a WebSocket endpoint (`--l1.ws` / `L1_WS`). The node must support:
+
+- `eth_subscribe` for new block headers
+- Full historical state access (archive is recommended for prover use cases)
+
+```bash
+# Example: Geth with WebSocket enabled
+geth --ws --ws.port 8546 --ws.api eth,net,web3
+```
+
+### L1 beacon node (HTTP)
+
+The driver requires an L1 consensus-layer beacon node endpoint (`--l1.beacon` / `L1_BEACON`) to fetch blob sidecars from EIP-4844 transactions.
+
+```bash
+# Example Lighthouse beacon API endpoint
+http://localhost:5052
+```
+
+<Note>
+If you do not operate a beacon node, you can alternatively provide `--blob.server` pointing to a blob archival service. One of `--l1.beacon` or `--blob.server` is required; both cannot be omitted.
+</Note>
+
+### taiko-geth (L2 execution engine)
+
+The driver and prover communicate with a `taiko-geth` execution engine over both the WebSocket JSON-RPC (`--l2.ws` / `L2_WS`) and the authenticated Engine API (`--l2.auth` / `L2_AUTH`).
+
+```bash
+# taiko-geth typical endpoints
+--l2.ws   ws://localhost:8546
+--l2.auth http://localhost:8551
+```
+
+You must also generate and share a JWT secret between `taiko-geth` and the client:
+
+```bash
+openssl rand -hex 32 > /path/to/jwt.hex
+```
+
+Pass the same file to `taiko-geth` via `--authrpc.jwtsecret /path/to/jwt.hex` and to `taiko-client` via `--jwtSecret /path/to/jwt.hex` (or `JWT_SECRET`).
+
+<Warning>
+The JWT secret file must be readable by both processes but should not be world-readable. Set permissions accordingly: `chmod 600 /path/to/jwt.hex`.
+</Warning>
+
+## Role-specific requirements
+
+### Proposer
+
+The proposer submits L2 transaction batches to the L1 Inbox contract and pays L1 gas fees. You need:
+
+- A funded L1 EOA private key (`--l1.proposerPrivKey` / `L1_PROPOSER_PRIV_KEY`)
+- Sufficient ETH on L1 for gas costs
+
+```bash
+# Export your proposer private key (no 0x prefix required by the flag, but accepted)
+export L1_PROPOSER_PRIV_KEY=<your-hex-encoded-private-key>
+```
+
+<Warning>
+Never commit or log your private key. Use environment variables or a secrets manager.
+</Warning>
+
+### Prover
+
+The prover submits validity proofs to the L1 Inbox contract and manages bond deposits. You need:
+
+- A funded L1 EOA private key (`--l1.proverPrivKey` / `L1_PROVER_PRIV_KEY`) with ETH for gas
+- A TAIKO token balance for prover bonds (the bond token on mainnet is `0x10dea67478c5F8C5E2D90e5E9B26dBe60c54d800`)
+- A running [Raiko](https://github.com/taikoxyz/raiko) host service providing SGX and/or ZKVM proof generation (`--raiko.host` / `RAIKO_HOST`)
+
+```bash
+export L1_PROVER_PRIV_KEY=<your-hex-encoded-private-key>
+export RAIKO_HOST=http://localhost:8080
+```
+
+<Info>
+SGX provers also require access to an Automata DCAP attestation service. See the [Prover](/node/prover) page for full setup instructions.
+</Info>
+
+## Network connectivity
+
+| Destination | Protocol | Port | Purpose |
+|---|---|---|---|
+| L1 node | WebSocket | 8546 (default) | Block subscription and transaction submission |
+| L1 beacon | HTTP | 5052 (default) | Blob sidecar retrieval |
+| taiko-geth | WebSocket | 8546 (default) | L2 chain queries |
+| taiko-geth | HTTP (auth) | 8551 (default) | Engine API (fork choice, payload) |
+| Raiko host | HTTP | 8080 (example) | Proof requests (prover only) |
+| P2P peers | TCP/UDP | configurable | Block gossip (optional P2P sync) |
+
+Ensure your firewall allows outbound connections to your L1 and beacon node, and inbound connections if you intend to serve as a P2P sync checkpoint for other nodes.

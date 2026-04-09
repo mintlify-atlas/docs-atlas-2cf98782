@@ -1,0 +1,209 @@
+---
+title: "Block derivation"
+description: "How Taiko translates on-chain proposals into executable L2 blocks, covering metadata architecture, blob-based transaction data, and anchor transactions."
+---
+
+Block derivation is the process of turning an on-chain `Proposed` event into a fully specified, executable L2 block. Taiko's Shasta fork organizes this process into three metadata tiers, with strict validation rules at each level.
+
+## Terminology
+
+- **Proposal**: The unit of on-chain submission. A single proposal can contain one or more derivation sources, each producing one or more L2 blocks.
+- **Finalization**: The state where a proposal's post-state is confirmed as final (replaces "verification" in earlier forks).
+- **Derivation source**: A single blob-backed manifest within a proposal — either a regular proposer source or a forced inclusion.
+
+## Metadata architecture
+
+Block construction requires metadata organized into three distinct tiers. Each tier scopes progressively narrower: proposal → source → block.
+
+### Proposal-level metadata
+
+Shared across all blocks and derivation sources within one proposal.
+
+| Field | Description |
+|---|---|
+| `id` | A unique, sequential identifier for the proposal |
+| `proposer` | The address that proposed the proposal |
+| `timestamp` | The L1 block timestamp when the proposal was accepted |
+| `endOfSubmissionWindowTimestamp` | Last slot timestamp where the current preconfer can propose (`0` for whitelisted preconfirmations) |
+| `parentProposalHash` | Hash of the parent proposal |
+| `originBlockNumber` | The L1 block number **one block before** the proposal was accepted |
+| `originBlockHash` | The hash of `originBlockNumber` |
+| `basefeeSharingPctg` | Percentage of base fee paid to coinbase |
+
+### Derivation source-level metadata
+
+Specific to each derivation source within a proposal.
+
+| Field | Description |
+|---|---|
+| `isForcedInclusion` | Whether this source originated from a forced inclusion |
+| `numBlocks` | Total number of blocks in this derivation source |
+
+### Block-level metadata
+
+Unique to each individual L2 block.
+
+| Field | Description |
+|---|---|
+| `number` | The L2 block number |
+| `difficulty` | Random number seed (`keccak(parent.difficulty, block.number)`) |
+| `index` | Zero-based index of the block within the proposal |
+| `timestamp` | Block timestamp |
+| `coinbase` | Coinbase address for the block |
+| `gasLimit` | Block gas limit |
+| `transactions` | List of raw transactions included in the block |
+| `anchorBlockNumber` | The L1 block number this block anchors to |
+| `anchorBlockHash` | L1 block hash at `anchorBlockNumber` |
+| `anchorStateRoot` | L1 state root at `anchorBlockNumber` |
+
+## Derivation source manifests
+
+Transaction data is not posted in calldata — it travels in **EIP-4844 blobs**. The `Proposed` event references a `BlobSlice` for each derivation source. A `BlobSlice` locates binary data spread across one or more blobs.
+
+### Data structures
+
+```solidity
+/// @notice Represents a proposal manifest containing proposal-level metadata and all sources
+struct ProposalManifest {
+  DerivationSourceManifest[] sources;
+}
+
+/// @notice Represents a derivation source manifest containing blocks for one source
+struct DerivationSourceManifest {
+  BlockManifest[] blocks;
+}
+
+/// @notice Represents a block manifest
+struct BlockManifest {
+  uint48   timestamp;
+  address  coinbase;
+  uint48   anchorBlockNumber; // 0 = inherit parent's anchor
+  uint48   gasLimit;
+  SignedTransaction[] transactions;
+}
+```
+
+Each blob's data is ZLIB-compressed and RLP-encoded. The derivation process decodes it per-source:
+
+<Steps>
+  <Step title="Blob validation">
+    Verify `blobSlice.blobHashes.length > 0`. Each blob is `4096 × 32 = 131,072` bytes (EIP-4844).
+  </Step>
+  <Step title="Offset and version check">
+    Confirm `blobSlice.offset <= BLOB_BYTES - 64`. Extract version from bytes `[offset, offset+32)` and verify it equals `0x1`.
+  </Step>
+  <Step title="Decompression and decoding">
+    Extract data size from bytes `[offset+32, offset+64)`. Apply ZLIB decompression to `[offset+64, offset+64+size)`. RLP-decode the result.
+  </Step>
+  <Step title="Block count validation">
+    Verify `manifest.blocks.length <= DERIVATION_SOURCE_MAX_BLOCKS` (192). For forced inclusions, exactly one block is required.
+  </Step>
+</Steps>
+
+If any validation step fails for a source, that source is replaced with a **default source manifest** — a single block containing only the anchor transaction. Other sources are unaffected. This isolates failures and prevents a malicious proposer from invalidating valid forced inclusions.
+
+## Metadata validation rules
+
+### Timestamp validation
+
+Block timestamps must fall within a bounded window:
+
+- **Upper bound**: `proposal.timestamp`
+- **Lower bound**: `max(parent.timestamp + 1, proposal.timestamp - TIMESTAMP_MAX_OFFSET, SHASTA_FORK_TIME)`
+
+If any block's timestamp falls outside this window, the entire derivation source is replaced with the default manifest.
+
+### Anchor block number validation
+
+Anchor blocks must advance monotonically and stay within a bounded offset of the proposal origin:
+
+- **Non-monotonic**: `anchorBlockNumber < parent.anchorBlockNumber` → replace source
+- **Future reference**: `anchorBlockNumber > proposal.originBlockNumber` → replace source
+- **Excessive lag**: `anchorBlockNumber < proposal.originBlockNumber - MAX_ANCHOR_OFFSET` → replace source
+
+<Note>
+  Forced inclusion sources intentionally inherit the parent anchor and are never penalized for
+  a stagnant anchor number. Only proposer-supplied sources are subject to anchor lag checks.
+</Note>
+
+### Gas limit validation
+
+Gas limit changes are constrained to `±BLOCK_GAS_LIMIT_MAX_CHANGE` parts per million (default: 200, i.e. ±0.02%) per block.
+
+```
+upperBound = min(parent.gasLimit × (1_000_000 + 200) / 1_000_000, MAX_BLOCK_GAS_LIMIT)
+lowerBound = max(parent.gasLimit × (1_000_000 - 200) / 1_000_000, MIN_BLOCK_GAS_LIMIT)
+```
+
+An additional `1,000,000` gas is added to the final limit to reserve headroom for the mandatory `Anchor.anchorV4` transaction.
+
+## Anchor transaction
+
+Every L2 block contains exactly one anchor transaction as its **first** transaction. The anchor is a privileged system call — it runs under the golden touch address and cannot be replaced.
+
+The anchor calls `anchorV4` on the L2 `Anchor` contract with the L1 checkpoint fields:
+
+| Parameter | Type | Description |
+|---|---|---|
+| `anchorBlockNumber` | `uint48` | L1 block number to anchor (`0` to skip) |
+| `anchorBlockHash` | `bytes32` | L1 block hash at `anchorBlockNumber` |
+| `anchorStateRoot` | `bytes32` | L1 state root at `anchorBlockNumber` |
+
+The anchor transaction:
+- Verifies incoming anchor parameters are valid relative to the latest stored anchor state
+- Persists L1 block data via `checkpointStore.saveCheckpoint` when the anchor advances
+- Runs with a gas limit of exactly **1,000,000 gas**, enforced by the node software
+- Must be sent from and signed by the **golden touch address** (system account)
+
+<Warning>
+  Any L2 block where the anchor transaction does not appear as the first transaction, or where it
+  fails, is considered invalid. ZK proofs must verify the anchor's correctness as part of the
+  circuit instance.
+</Warning>
+
+## Block header encoding
+
+Metadata is encoded into the L2 block header before transaction execution:
+
+| Metadata field | Header field |
+|---|---|
+| `number` | `number` |
+| `timestamp` | `timestamp` |
+| `difficulty` | `difficulty` |
+| `gasLimit` | `gasLimit` |
+| `basefeeSharingPctg` | First byte of `extraData` |
+| `proposalId` | Bytes 1–6 of `extraData` |
+
+Additional fields set before execution (not from metadata):
+
+| Header field | Value |
+|---|---|
+| `parentHash` | Hash of the previous L2 block |
+| `mixHash` | Set to `prevRandao` per EIP-4399 |
+| `baseFee` | Calculated from parent and current timestamps per EIP-4396 |
+
+## Protocol constants
+
+| Constant | Value | Description |
+|---|---|---|
+| `DERIVATION_SOURCE_MAX_BLOCKS` | 192 | Max blocks per derivation source (one Ethereum epoch at ~1s L2 block time) |
+| `MAX_ANCHOR_OFFSET` (Mainnet) | 512 | Max anchor block lag from proposal origin |
+| `MAX_ANCHOR_OFFSET` (Hoodi) | 128 | Max anchor block lag (testnet) |
+| `TIMESTAMP_MAX_OFFSET` (Mainnet) | 6,144 s | Max timestamp offset (12 s × 512) |
+| `BLOCK_GAS_LIMIT_MAX_CHANGE` | 200 ppm | Max per-block gas limit change |
+| `MIN_BLOCK_GAS_LIMIT` | 10,000,000 | Floor for block gas limit |
+| `MAX_BLOCK_GAS_LIMIT` | 45,000,000 | Ceiling for block gas limit |
+| `INITIAL_BASE_FEE` | 0.025 gwei | Genesis base fee |
+| `MAINNET_MIN_BASE_FEE` | 0.01 gwei | Mainnet base fee floor |
+| `MAX_BASE_FEE` | 1 gwei | Base fee ceiling |
+
+## Related concepts
+
+<CardGroup cols={2}>
+  <Card title="Based rollup" icon="link" href="/concepts/based-rollup">
+    How proposals reach L1 and who is allowed to submit them.
+  </Card>
+  <Card title="Proof system" icon="shield-check" href="/concepts/proof-system">
+    How the derived blocks are proved valid using SGX and ZK proofs.
+  </Card>
+</CardGroup>

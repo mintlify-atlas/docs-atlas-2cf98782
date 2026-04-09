@@ -1,0 +1,325 @@
+---
+title: "Bridge relayer"
+description: "Run the Taiko bridge relayer to watch for cross-chain bridge events and relay messages between L1 and L2."
+---
+
+The bridge relayer watches for bridge events on L1 and L2 and automatically relays cross-chain messages to their destination chain. It has two subcommands:
+
+- **`indexer`** — indexes `MessageSent` and `MessageStatusChanged` events from the bridge into a MySQL database and publishes them to a RabbitMQ queue.
+- **`processor`** — consumes messages from the queue, generates Merkle proofs, and submits `processMessage` transactions on the destination chain.
+
+<Note>
+Both the indexer and processor must connect to the same MySQL database and RabbitMQ instance. Run the indexer first — it feeds the queue that the processor consumes.
+</Note>
+
+## Prerequisites
+
+- [Go](https://go.dev/dl/) 1.21 or later
+- MySQL 8.0
+- RabbitMQ 3.x
+- [goose](https://github.com/pressly/goose) (for database migrations)
+- WebSocket RPC endpoints for the source and destination chains
+
+## Setup
+
+<Steps>
+  <Step title="Start MySQL and RabbitMQ">
+    Use Docker Compose to start MySQL and RabbitMQ locally:
+
+    ```bash
+    cd packages/relayer/docker-compose
+    docker-compose up -d db rabbitmq
+    ```
+
+    The Compose file starts:
+    - MySQL 8.0 on port `3306` with database `relayer`
+    - RabbitMQ 3 on AMQP port `5672`, management UI on `15672`
+
+    <Tip>
+      RabbitMQ management UI is accessible at `http://localhost:15672`. Default credentials are `guest` / `guest`.
+    </Tip>
+  </Step>
+
+  <Step title="Run database migrations">
+    Apply the relayer schema using goose:
+
+    ```bash
+    cd packages/relayer/migrations
+    goose mysql "<user>:<password>@tcp(localhost:3306)/relayer" status
+    goose mysql "<user>:<password>@tcp(localhost:3306)/relayer" up
+    ```
+
+    Replace `<user>` and `<password>` with your MySQL credentials.
+  </Step>
+
+  <Step title="Build the relayer binary">
+    From the `packages/relayer` directory:
+
+    ```bash
+    go build -o relayer ./cmd/
+    ```
+  </Step>
+
+  <Step title="Configure the indexer">
+    Copy the example indexer environment file and edit it:
+
+    ```bash
+    cp .l1indexer.example.env .l1indexer.env
+    ```
+
+    Edit `.l1indexer.env` with your values:
+
+    ```env
+    HTTP_PORT=4103
+    METRICS_HTTP_PORT=6062
+
+    # Database
+    DATABASE_USER=
+    DATABASE_PASSWORD=
+    DATABASE_NAME=relayer
+    DATABASE_HOST=localhost:3306
+    DATABASE_MAX_IDLE_CONNS=50
+    DATABASE_MAX_OPEN_CONNS=3000
+    DATABASE_CONN_MAX_LIFETIME=100000
+
+    # RabbitMQ queue
+    QUEUE_USER=
+    QUEUE_PASSWORD=
+    QUEUE_HOST=localhost
+    QUEUE_PORT=5672
+
+    # Bridge contracts
+    EVENT_NAME=MessageSent
+    SRC_SIGNAL_SERVICE_ADDRESS=0xC51aaC3cfF330586435cf2168FAd9E5F3c1a8654
+    SRC_BRIDGE_ADDRESS=0x1c406D71342D2C368e3B35F5c3F573E51Aa2E88f
+    DEST_BRIDGE_ADDRESS=0x1670010000000000000000000000000000000001
+    SRC_TAIKO_ADDRESS=0xC069c3d2a9f2479F559AD34485698ad5199C555f
+
+    # RPC endpoints
+    SRC_RPC_URL=wss://l1ws.internal.taiko.xyz
+    DEST_RPC_URL=wss://ws.internal.taiko.xyz
+
+    # Indexing options
+    CORS_ORIGINS=*
+    NUM_GOROUTINES=50
+    BLOCK_BATCH_SIZE=100
+    CONFIRMATIONS_BEFORE_INDEXING=1
+    ```
+  </Step>
+
+  <Step title="Configure the processor">
+    Copy the example processor environment file and edit it:
+
+    ```bash
+    cp .l1processor.example.env .l1processor.env
+    ```
+
+    Edit `.l1processor.env` with your values:
+
+    ```env
+    PROMETHEUS_HTTP_PORT=6062
+
+    # Database
+    DATABASE_USER=
+    DATABASE_PASSWORD=
+    DATABASE_NAME=relayer
+    DATABASE_HOST=localhost:3306
+    DATABASE_MAX_IDLE_CONNS=50
+    DATABASE_MAX_OPEN_CONNS=3000
+    DATABASE_CONN_MAX_LIFETIME=100000
+
+    # RabbitMQ queue
+    QUEUE_USER=
+    QUEUE_PASSWORD=
+    QUEUE_HOST=localhost
+    QUEUE_PORT=5672
+
+    # Processor identity
+    PROCESSOR_PRIVATE_KEY=
+
+    # Destination chain contracts
+    DEST_BRIDGE_ADDRESS=0x1000777700000000000000000000000000000004
+    DEST_ERC20_VAULT_ADDRESS=0x1000777700000000000000000000000000000002
+    DEST_ERC721_VAULT_ADDRESS=0x1000777700000000000000000000000000000008
+    DEST_ERC1155_VAULT_ADDRESS=0x1000777700000000000000000000000000000009
+    DEST_TAIKO_ADDRESS=0x1000777700000000000000000000000000000001
+
+    # Source chain contracts
+    SRC_SIGNAL_SERVICE_ADDRESS=0x998abeb3E57409262aE5b751f60747921B33613E
+    HOP_SIGNAL_SERVICE_ADDRESSES=0x1000777700000000000000000000000000000007
+    HOP_TAIKO_ADDRESSES=0x1000777700000000000000000000000000000007
+
+    # RPC endpoints
+    SRC_RPC_URL=wss://l1ws.internal.taiko.xyz
+    DEST_RPC_URL=wss://l3ws.internal.taiko.xyz
+    HOP_RPC_URLS=wss://ws.internal.taiko.xyz
+
+    # Processing options
+    CONFIRMATIONS_BEFORE_PROCESSING=2
+    CORS_ORIGINS=*
+    NUM_GOROUTINES=50
+    BLOCK_BATCH_SIZE=100
+    HEADER_SYNC_INTERVAL_IN_SECONDS=2
+    ```
+
+    <Warning>
+      `PROCESSOR_PRIVATE_KEY` is the private key of the account that submits `processMessage` transactions on the destination chain. This account must have sufficient funds to pay gas fees. Never commit this value to version control.
+    </Warning>
+  </Step>
+
+  <Step title="Run the indexer">
+    Point the relayer at the indexer environment file and start it:
+
+    ```bash
+    export RELAYER_ENV_FILE=./.l1indexer.env
+    ./relayer indexer
+    ```
+  </Step>
+
+  <Step title="Run the processor">
+    In a separate terminal, point the relayer at the processor environment file and start it:
+
+    ```bash
+    export RELAYER_ENV_FILE=./.l1processor.env
+    ./relayer processor
+    ```
+
+    The processor will consume messages from RabbitMQ and submit proof transactions on the destination chain.
+  </Step>
+</Steps>
+
+## Available subcommands
+
+The relayer exposes five subcommands:
+
+| Subcommand  | Description                                                        |
+| ----------- | ------------------------------------------------------------------ |
+| `indexer`   | Indexes bridge events into MySQL and publishes to RabbitMQ         |
+| `processor` | Processes queued messages and submits proofs on destination chain  |
+| `api`       | Starts the HTTP API server                                         |
+| `watchdog`  | Monitors bridge message states                                     |
+| `bridge`    | Bridge utility subcommand                                          |
+
+```bash
+# List all subcommands
+./relayer --help
+
+# Show flags for the indexer
+./relayer indexer --help
+
+# Show flags for the processor
+./relayer processor --help
+```
+
+## Environment variable reference
+
+### Common (both indexer and processor)
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DATABASE_USER` | Yes | — | MySQL username |
+| `DATABASE_PASSWORD` | Yes | — | MySQL password |
+| `DATABASE_NAME` | Yes | — | MySQL database name |
+| `DATABASE_HOST` | Yes | — | MySQL host and port (e.g. `localhost:3306`) |
+| `DATABASE_MAX_IDLE_CONNS` | No | `50` | Max idle database connections |
+| `DATABASE_MAX_OPEN_CONNS` | No | `200` | Max open database connections |
+| `DATABASE_CONN_MAX_LIFETIME` | No | `10` | Connection max lifetime in seconds |
+| `SRC_RPC_URL` | Yes | — | WebSocket RPC URL for the source chain |
+| `DEST_RPC_URL` | Yes | — | WebSocket RPC URL for the destination chain |
+| `QUEUE_USER` | Yes | — | RabbitMQ username |
+| `QUEUE_PASSWORD` | Yes | — | RabbitMQ password |
+| `QUEUE_HOST` | Yes | — | RabbitMQ host |
+| `QUEUE_PORT` | Yes | — | RabbitMQ AMQP port |
+| `METRICS_HTTP_PORT` | No | `6061` | Port for Prometheus metrics endpoint |
+| `ETH_CLIENT_TIMEOUT` | No | `10` | Timeout in seconds for ETH client calls |
+| `BACKOFF_RETRY_INTERVAL` | No | `12` | Retry interval in seconds on error |
+| `BACKOFF_MAX_RETRIES` | No | `5` | Maximum retry attempts on error |
+
+### Indexer-specific
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SRC_BRIDGE_ADDRESS` | Yes | — | Bridge contract address on the source chain |
+| `DEST_BRIDGE_ADDRESS` | Yes | — | Bridge contract address on the destination chain |
+| `SRC_SIGNAL_SERVICE_ADDRESS` | No | — | SignalService address on the source chain |
+| `SRC_TAIKO_ADDRESS` | No | — | Taiko contract address on the source chain |
+| `EVENT_NAME` | No | — | Event type to index: `MessageSent` or `MessageStatusChanged` |
+| `BLOCK_BATCH_SIZE` | No | `10` | Number of blocks to query per batch |
+| `NUM_GOROUTINES` | No | `10` | Max concurrent goroutines for indexing |
+| `SYNC_MODE` | No | `sync` | `sync` to resume, `resync` to restart from genesis |
+| `WATCH_MODE` | No | `filter-and-subscribe` | `filter`, `subscribe`, `filter-and-subscribe`, or `crawl-past-blocks` |
+| `CONFIRMATIONS_BEFORE_INDEXING` | No | `1` | Block confirmations required before indexing an event |
+| `SUBSCRIPTION_BACKOFF_IN_SECONDS` | No | `30` | Backoff in seconds when resubscribing after a failure |
+| `MIN_FEE_TO_INDEX` | No | `0` | Minimum fee for a message to be added to the queue |
+| `TARGET_BLOCK_NUMBER` | No | — | Index only transactions in this specific block |
+| `WAIT_FOR_CONFIRMATION_TIMEOUT` | No | `5m` | Timeout when waiting for block confirmations |
+
+### Processor-specific
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `PROCESSOR_PRIVATE_KEY` | Yes | — | Private key of the relayer account on the destination chain |
+| `DEST_TAIKO_ADDRESS` | Yes | — | Taiko contract address on the destination chain |
+| `DEST_ERC20_VAULT_ADDRESS` | Yes | — | ERC20Vault address on the destination chain |
+| `DEST_ERC721_VAULT_ADDRESS` | Yes | — | ERC721Vault address on the destination chain |
+| `DEST_ERC1155_VAULT_ADDRESS` | Yes | — | ERC1155Vault address on the destination chain |
+| `DEST_BRIDGE_ADDRESS` | No | — | Bridge contract address on the destination chain |
+| `DEST_QUOTA_MANAGER_ADDRESS` | No | — | QuotaManager address on the destination chain |
+| `HEADER_SYNC_INTERVAL_IN_SECONDS` | No | `10` | Polling interval in seconds for header sync checks |
+| `CONFIRMATIONS_BEFORE_PROCESSING` | No | `3` | Block confirmations before processing a message |
+| `CONFIRMATIONS_TIMEOUT_IN_SECONDS` | No | `360` | Timeout in seconds waiting for a processed message receipt |
+| `PROFITABLE_ONLY` | No | `false` | Only process messages estimated to be profitable |
+| `QUEUE_PREFETCH_COUNT` | No | `1` | Number of messages to prefetch from queue |
+| `ENABLE_TAIKO_L2` | No | `false` | Instantiate a TaikoL2 contract from `DEST_TAIKO_ADDRESS` |
+| `TARGET_TX_HASH` | No | — | Process only this specific transaction hash, bypassing the queue |
+| `MAX_MESSAGE_RETRIES` | No | `5` | Maximum retries for unprofitable messages |
+| `UNPROFITABLE_MESSAGE_QUEUE_EXPIRATION` | No | — | Seconds before an unprofitable message is re-queued |
+| `MIN_FEE_TO_PROCESS` | No | `0` | Minimum fee required to process a message |
+
+## API
+
+The relayer exposes a REST API for querying indexed bridge events.
+
+### `GET /events`
+
+Returns paginated bridge events filtered by address.
+
+**Required parameters:**
+
+| Parameter | Description |
+| --- | --- |
+| `address` | Ethereum address of the message sender |
+
+**Optional parameters:**
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `chainID` | all chains | Chain ID of the source chain |
+| `msgHash` | all | Filter by message hash |
+| `eventType` | all | `0` for ETH transfers, `1` for ERC20 transfers |
+| `event` | all | Event name: `MessageSent` or `MessageStatusChanged` |
+| `page` | `0` | Page number |
+| `size` | `100` | Items per page |
+
+**Example request:**
+
+```bash
+curl "http://localhost:4101/events?address=0x79B9F64744C98Cd8cc20ADb79B6a297E964254cc&page=0&size=10"
+```
+
+**Example response:**
+
+```json
+{
+  "items": [
+    {
+      "id": 4,
+      "name": "MessageSent",
+      "data": { ... }
+    }
+  ],
+  "page": 0,
+  "size": 10,
+  "total": 1
+}
+```

@@ -1,0 +1,192 @@
+---
+title: "Proof system"
+description: "How Taiko's multi-tier proof system uses SGX and ZK proofs to verify L2 state, including proof submission, proving windows, and the batch proving model."
+---
+
+Taiko uses a **multi-tier proof system** to verify that L2 state transitions are correct. Proofs are submitted on L1 via `Inbox.prove` and must cover a contiguous range of proposals. Different proof tiers offer different trust/latency tradeoffs.
+
+## Overview
+
+<CardGroup cols={2}>
+  <Card title="SGX (optimistic tier)" icon="cpu">
+    SGX proofs are produced by trusted execution environments. They are faster and cheaper to
+    generate than ZK proofs, but require trust in Intel's remote attestation infrastructure.
+  </Card>
+  <Card title="ZK proofs" icon="lock">
+    ZK proofs (zero-knowledge validity proofs) are the highest-trust tier. They require no
+    trusted hardware — validity is guaranteed by cryptographic soundness alone.
+  </Card>
+</CardGroup>
+
+<Note>
+  Taiko is a **type-1 ZK-EVM** — it aims for full Ethereum equivalence at the bytecode level.
+  Any contract or tooling that works on Ethereum works on Taiko without modification.
+</Note>
+
+## Transaction list (txList)
+
+The transaction list for each L2 block travels in EIP-4844 blobs. Proofs must verify:
+
+- The `txList` byte size is within `blockMaxTxListBytes`
+- The `txList` RLP-decodes into a valid list of transactions without trailing bytes
+- The number of transactions does not exceed `blockMaxTransactions`
+- The total gas limit of valid transactions does not exceed `blockMaxGasLimit`
+
+For an **invalid `txList`**, the corresponding L2 block contains only the anchor transaction. For a **valid `txList`**, the proof must additionally verify the validity of each individual transaction against the Yellow Paper rules (valid signature, nonce, sender balance, intrinsic gas, base fee, etc.).
+
+ZK circuits must also prove that the chosen `txList` is a slice of the committed blob data, using the `blobHash` opcode introduced by EIP-4844.
+
+## What proofs must verify
+
+### Anchor transaction
+
+Every L2 block starts with an anchor transaction. Proofs must verify:
+
+- `Anchor.anchorV4(...)` is the first transaction in the block (Shasta fork)
+- The anchor is called with the correct `ProposalParams` and `BlockParams` arguments
+- The caller is the **golden touch address** (`0x0000777735367b36bC9B61C50022d9D0700dB4Ec`)
+- The transaction used `k = 1` (or `k = 2` if the calculated `r` is zero) as the signature parameter
+- The transaction fee is `0` and its status code is `1` (success)
+- The gas limit is exactly `1,000,000` (`ANCHOR_GAS_LIMIT`)
+
+```solidity
+function anchorV4(
+    ProposalParams calldata _proposalParams,
+    BlockParams calldata _blockParams
+) external;
+```
+
+Where `BlockParams` carries the L1 anchor block number, hash, and state root for the current block, and `ProposalParams` carries the submission window end timestamp for the containing proposal.
+
+### Proposal metadata (Shasta)
+
+In the Shasta fork, the proof covers a `Commitment` struct (see [Inbox](/contracts/inbox)) that encodes the range of proposals being proven. Each proposal is identified by its hash in the ring buffer; the proof must verify that the state transitions across all proposals in the range are correct.
+
+The key public inputs to the proof circuit include:
+- The `firstProposalParentBlockHash` (chaining to the last finalized block)
+- The `endStateRoot` (the post-state being committed to)
+- The `endBlockNumber` (the last L2 block number proven)
+- Per-proposal `Transition` data (proposer address, timestamp, end block hash)
+
+### Block header
+
+ZK proofs must verify the integrity of the full L2 block header and confirm that it hashes to the expected block hash. The Ethereum-equivalent block header format is:
+
+```solidity
+struct BlockHeader {
+    bytes32   parentHash;
+    bytes32   ommersHash;    // must be keccak256([])
+    address   proposer;
+    bytes32   stateRoot;
+    bytes32   transactionsRoot;
+    bytes32   receiptsRoot;
+    bytes32[8] logsBloom;   // must be all zeros
+    uint256   difficulty;   // must be 0
+    uint128   height;
+    uint64    gasLimit;
+    uint64    gasUsed;
+    uint64    timestamp;
+    bytes     extraData;    // must be ""
+    bytes32   mixHash;
+    uint64    nonce;        // must be 0
+    uint256   baseFeePerGas;
+    bytes32   withdrawalsRoot;
+}
+```
+
+### Global EVM variables
+
+Block-level EVM variables are not part of the MPT and must be proven separately by the circuit:
+
+| Variable | Verified against |
+|---|---|
+| `block.number` | `meta.id` and the block header `height` |
+| `block.timestamp` | `meta.proposedAt` and the block header `timestamp` |
+| `block.gaslimit` | `meta.gasLimit` |
+| `block.coinbase` | `meta.proposer` |
+| `block.prevrandao` | `mixHash` in block header and `meta.mixHash` |
+| `block.basefee` | Anchor transaction, recalculated in-circuit |
+| `blockhash(n)` | Most recent 256 hashes stored in the anchor's plonk lookup table |
+
+### Signal storage
+
+- **L2 Signal Service**: The L1 storage root of the signal service is the second anchor parameter. ZK circuits verify it via an MPT proof against the state root in `meta.l1Hash`.
+- **L1 Signal Service**: The L2 storage root is verified in-circuit via an MPT proof against the post-block state root.
+
+## Proof submission
+
+Proofs are submitted on L1 by calling:
+
+```solidity
+/// @notice Verifies a batch proof covering multiple consecutive proposals and finalizes them.
+/// @param _data The encoded ProveInput struct.
+/// @param _proof The validity proof for the batch of proposals.
+function prove(bytes calldata _data, bytes calldata _proof) external;
+```
+
+The `ProveInput` contains a `Commitment` struct that specifies the range of proposals being proved:
+
+```solidity
+struct Commitment {
+    uint48     firstProposalId;
+    bytes32    firstProposalParentBlockHash;
+    bytes32    lastProposalHash;
+    address    actualProver;
+    uint48     endBlockNumber;
+    bytes32    endStateRoot;
+    Transition[] transitions;
+}
+```
+
+A single `prove` call can cover multiple consecutive proposals in batch, which amortizes the fixed L1 gas cost of proof verification over many blocks.
+
+## Proving window
+
+The `provingWindow` (configured in `IInbox.Config`) is the duration after a proposal is accepted during which the assigned prover has **exclusive rights** to prove the first transition. Once the window expires:
+
+- The first transition becomes **open** — any eligible prover can prove it
+- The assigned prover loses their exclusive right to the first transition
+- The bond manager settles a liveness bond: 50% is credited to the actual prover, 50% is burned
+
+<Tabs>
+  <Tab title="Within proving window">
+    The block's assigned prover holds exclusive rights. Other provers cannot submit the first
+    transition. The assigned prover is incentivized to prove quickly to avoid bond slashing.
+  </Tab>
+  <Tab title="After proving window">
+    The transition becomes open. Any prover can step in. If a prover other than the assigned one
+    proves it, the liveness bond is partially redistributed to the actual prover and partially burned.
+  </Tab>
+</Tabs>
+
+For any transition other than the first, there is no proving window — the fastest prover wins.
+
+## Liveness bond settlement
+
+When a proof is submitted late (after the proving window), the inbox applies at most one liveness bond settlement inside `prove`:
+
+- **50%** of the debited liveness bond is credited to the actual prover
+- **50%** is burned
+
+This settlement is best-effort and applied only for the first proven proposal in a batch.
+
+## Prover whitelist
+
+When a `proverWhitelist` address is configured in `IInbox.Config`, only whitelisted provers can submit proofs within `permissionlessProvingDelay`. After that delay, proving becomes permissionless regardless of whitelist status.
+
+```solidity
+/// @notice The delay after which proving becomes permissionless when whitelist is enabled
+/// @dev Must be greater than provingWindow
+uint48 permissionlessProvingDelay;
+```
+
+## Related concepts
+
+<CardGroup cols={2}>
+  <Card title="Contestable validity" icon="scale" href="/concepts/contestable-validity">
+    How proofs can be contested, bond mechanics, and the multi-tier escalation process.
+  </Card>
+  <Card title="Block derivation" icon="layers" href="/concepts/block-derivation">
+    What the proof is proving: how proposals become L2 blocks.
+  </Card>
+</CardGroup>

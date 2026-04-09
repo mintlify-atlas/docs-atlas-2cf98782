@@ -1,0 +1,88 @@
+---
+title: "Based rollup"
+description: "How Taiko uses Ethereum L1 validators as its sequencer, inheriting Ethereum's liveness and censorship resistance without a separate sequencer."
+---
+
+A **based rollup** (sometimes called an L1-sequenced rollup) is a rollup where L2 block sequencing is driven by Ethereum L1 validators rather than by a separate, dedicated sequencer operator. Taiko is the first based rollup on Ethereum.
+
+## How sequencing works
+
+In a conventional rollup, a centralized or permissioned sequencer decides which transactions get included in L2 blocks, in what order, and when. This introduces sequencer risk: the sequencer can censor transactions, extract MEV unilaterally, or go offline and halt the chain.
+
+In Taiko's based rollup architecture, any Ethereum L1 validator (or anyone permitted by the current preconfirmation schedule) can call `Inbox.propose` to submit a new L2 proposal directly to the L1 `Inbox` contract. The L1 block that contains the `propose` transaction determines ordering — block proposals are totally ordered by their position in the L1 chain.
+
+<Note>
+  Because proposal ordering is determined by Ethereum's own consensus, Taiko inherits Ethereum's
+  sequencing properties directly. There is no Taiko-specific sequencer to trust, bribe, or censor you.
+</Note>
+
+```solidity
+/// @notice Proposes new L2 blocks and forced inclusions to the rollup using blobs for DA.
+/// @param _lookahead Encoded data forwarded to the proposer checker (i.e. lookahead payloads).
+/// @param _data The encoded ProposeInput struct.
+function propose(bytes calldata _lookahead, bytes calldata _data) external;
+```
+
+The `propose` call references blob data (EIP-4844) that contains the `DerivationSourceManifest` — the ordered list of L2 transactions for the proposal.
+
+## Preconfirmation lookahead
+
+While any Ethereum validator can propose in principle, Taiko adds a **preconfirmation lookahead** layer for performance. The lookahead maps Ethereum beacon proposer slots to eligible L2 proposers (opted-in URC operators), giving each operator a time window during which they are the authorized proposer.
+
+<CardGroup cols={2}>
+  <Card title="Slot-based windows" icon="clock">
+    Each opted-in operator's beacon slot timestamp acts as the deadline for their proposal window.
+    Empty beacon slots are assigned to the next opted-in operator, enabling advance proposals.
+  </Card>
+  <Card title="Fallback preconfer" icon="shield">
+    When no opted-in operator is available for a window, a whitelisted fallback preconfer can
+    propose. This ensures the chain continues even if no URC operators are active.
+  </Card>
+</CardGroup>
+
+If the forced inclusion delay is exceeded, the chain automatically switches to **permissionless mode**: anyone can propose, with no lookahead check. This is the censorship resistance backstop.
+
+## Liveness and censorship resistance
+
+Based sequencing gives Taiko two strong guarantees:
+
+<CardGroup cols={2}>
+  <Card title="Liveness" icon="activity">
+    The chain can always make progress as long as Ethereum is live. No single operator can halt
+    L2 block production.
+  </Card>
+  <Card title="Censorship resistance" icon="ban">
+    Any user can bypass the preconfirmation schedule by submitting a **forced inclusion**
+    transaction directly to L1. The proposer is then required to include it within a defined delay.
+  </Card>
+</CardGroup>
+
+### Forced inclusion
+
+Users who want guaranteed inclusion can publish blob data for a `DerivationSourceManifest` and call `Inbox.saveForcedInclusion`. The inbox queues the request. The next proposer who calls `propose` must drain at least `min(numDue, MAX_FORCED_INCLUSIONS_PER_PROPOSAL)` (currently up to 10) forced inclusions from the queue before their own transactions. A proposer who skips due forced inclusions is rejected by the contract.
+
+<Warning>
+  Forced inclusions must still be picked up by the next valid proposer. Until that happens, the
+  transactions remain in the queue — they are guaranteed inclusion, not immediate inclusion.
+</Warning>
+
+## Comparison with other rollup types
+
+| Property | Taiko (based) | Centralized sequencer | Decentralized sequencer committee |
+|---|---|---|---|
+| Sequencer trust | None — Ethereum L1 | Single operator | Committee threshold |
+| Censorship resistance | Ethereum-level | Depends on sequencer | Depends on committee |
+| Liveness | Ethereum-level | Single point of failure | Quorum dependent |
+| MEV | L1 validators | Sequencer only | Committee |
+| Sequencer exit / upgrade risk | None | High | Medium |
+
+## Related concepts
+
+<CardGroup cols={2}>
+  <Card title="Block derivation" icon="layers" href="/concepts/block-derivation">
+    How proposals accepted on L1 are translated into executable L2 blocks.
+  </Card>
+  <Card title="Proof system" icon="shield-check" href="/concepts/proof-system">
+    How Taiko's multi-tier SGX and ZK proof system finalizes L2 state.
+  </Card>
+</CardGroup>

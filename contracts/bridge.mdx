@@ -1,0 +1,294 @@
+---
+title: "Bridge"
+description: "The cross-chain messaging contract that enables trustless message passing between L1 and L2 using Merkle proof verification."
+---
+
+The `Bridge` contract holds Ether on each chain and enables arbitrary cross-chain message passing. Messages are sent by recording a signal hash in the `SignalService`, which is later proven on the destination chain via Merkle inclusion proofs. It is deployed at the same resolver name (`"bridge"`) on both L1 and L2 but may have different code hashes.
+
+## Interface
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IBridge {
+    function sendMessage(Message calldata _message)
+        external payable returns (bytes32 msgHash_, Message memory message_);
+
+    function processMessage(Message calldata _message, bytes calldata _proof)
+        external returns (Status, StatusReason);
+
+    function recallMessage(Message calldata _message, bytes calldata _proof) external;
+
+    function retryMessage(Message calldata _message, bool _isLastAttempt) external;
+
+    function failMessage(Message calldata _message) external;
+
+    function context() external view returns (Context memory ctx_);
+    function isMessageSent(Message calldata _message) external view returns (bool);
+    function nextMessageId() external view returns (uint64);
+    function hashMessage(Message memory _message) external pure returns (bytes32);
+}
+```
+
+## Functions
+
+### `sendMessage`
+
+Sends a message to the destination chain. Takes custody of `message.value + message.fee` ETH.
+
+```solidity
+function sendMessage(Message calldata _message)
+    external payable returns (bytes32 msgHash_, Message memory message_);
+```
+
+<ParamField path="_message" type="Message" required>
+  The message to send. The `id`, `from`, and `srcChainId` fields are set automatically; all other fields must be supplied by the caller.
+</ParamField>
+
+The function emits `MessageSent` and stores the message hash as a signal in the `SignalService`. The returned `msgHash_` can be monitored to track delivery.
+
+<Note>
+  `msg.value` must equal `_message.value + _message.fee` exactly. Any mismatch reverts with `B_INVALID_VALUE`.
+</Note>
+
+### `processMessage`
+
+Processes a bridge message on the destination chain. Callable by any address, including the `message.destOwner`.
+
+```solidity
+function processMessage(
+    Message calldata _message,
+    bytes calldata _proof
+) external returns (Status status_, StatusReason reason_);
+```
+
+<ParamField path="_message" type="Message" required>
+  The message to process. Must match the hash stored in the source chain's signal service.
+</ParamField>
+
+<ParamField path="_proof" type="bytes" required>
+  Merkle inclusion proof that the message hash exists in the source chain's signal service storage.
+</ParamField>
+
+The function verifies the Merkle proof, invokes the message call, updates the message status, and distributes the fee to the relayer. If the invocation fails, the message is set to `RETRIABLE`.
+
+<Warning>
+  Relayers (non-`destOwner` callers) are subject to a proof size limit of 200,000 bytes (`RELAYER_MAX_PROOF_BYTES`). Proofs larger than this can only be processed by `destOwner`.
+</Warning>
+
+### `recallMessage`
+
+Recalls a failed message back to the source chain, releasing its associated ETH to `message.srcOwner`.
+
+```solidity
+function recallMessage(Message calldata _message, bytes calldata _proof) external;
+```
+
+<ParamField path="_message" type="Message" required>
+  The original message to recall. Must have status `NEW` on the source chain.
+</ParamField>
+
+<ParamField path="_proof" type="bytes" required>
+  Merkle proof that the message has status `FAILED` on the destination chain.
+</ParamField>
+
+If `message.from` implements `IRecallableSender`, its `onMessageRecalled` callback is invoked. Otherwise, `message.value` is sent directly to `message.srcOwner`.
+
+### `retryMessage`
+
+Retries a `RETRIABLE` message invocation. Can be called by anyone if `message.gasLimit > 0` and this is not the last attempt.
+
+```solidity
+function retryMessage(Message calldata _message, bool _isLastAttempt) external;
+```
+
+<ParamField path="_message" type="Message" required>
+  The message to retry. Must have status `RETRIABLE`.
+</ParamField>
+
+<ParamField path="_isLastAttempt" type="bool" required>
+  When `true`, a failed invocation sets the message to `FAILED` and emits a failure signal rather than leaving it `RETRIABLE`.
+</ParamField>
+
+### `failMessage`
+
+Marks a `RETRIABLE` message as `FAILED`. Only callable by `message.destOwner`.
+
+```solidity
+function failMessage(Message calldata _message) external;
+```
+
+### `context`
+
+Returns the call context of the currently executing bridge message invocation.
+
+```solidity
+function context() external view returns (Context memory ctx_);
+```
+
+Message receiver contracts can call this to learn who sent the cross-chain message.
+
+## Data structures
+
+### `Message`
+
+<ResponseField name="id" type="uint64">
+  Auto-assigned message ID. Do not set manually.
+</ResponseField>
+
+<ResponseField name="fee" type="uint64">
+  Maximum processing fee for the relayer, in wei. Must be `0` if `gasLimit` is `0`.
+</ResponseField>
+
+<ResponseField name="gasLimit" type="uint32">
+  Gas limit passed to the `message.to` call on the destination chain. Use `0` to restrict processing to `destOwner` only.
+</ResponseField>
+
+<ResponseField name="from" type="address">
+  Auto-assigned to `msg.sender` on `sendMessage`. Do not set manually.
+</ResponseField>
+
+<ResponseField name="srcChainId" type="uint64">
+  Auto-assigned source chain ID. Do not set manually.
+</ResponseField>
+
+<ResponseField name="srcOwner" type="address">
+  Owner of the message on the source chain. Receives recalled ETH if `from` does not implement `IRecallableSender`.
+</ResponseField>
+
+<ResponseField name="destChainId" type="uint64">
+  Target chain ID. Must differ from the current chain.
+</ResponseField>
+
+<ResponseField name="destOwner" type="address">
+  Owner of the message on the destination chain. Can process messages with `gasLimit = 0` and is the sole caller allowed to call `failMessage`.
+</ResponseField>
+
+<ResponseField name="to" type="address">
+  Destination address called on the destination chain.
+</ResponseField>
+
+<ResponseField name="value" type="uint256">
+  ETH amount (in wei) forwarded to `to` on the destination chain.
+</ResponseField>
+
+<ResponseField name="data" type="bytes">
+  Calldata forwarded to `to`. If non-empty, `to` must implement `IMessageInvocable` and the first 4 bytes must match the `onMessageInvocation` selector.
+</ResponseField>
+
+### `Context`
+
+Active during message invocation. Available to the receiving contract via `bridge.context()`.
+
+<ResponseField name="msgHash" type="bytes32">
+  Hash of the message currently being processed.
+</ResponseField>
+
+<ResponseField name="from" type="address">
+  Original sender address (`message.from`) on the source chain.
+</ResponseField>
+
+<ResponseField name="srcChainId" type="uint64">
+  Source chain ID.
+</ResponseField>
+
+### `Status`
+
+```solidity
+enum Status { NEW, RETRIABLE, DONE, FAILED, RECALLED }
+```
+
+| Value | Description |
+|---|---|
+| `NEW` | Message sent but not yet processed on the destination chain |
+| `RETRIABLE` | First invocation failed; can be retried |
+| `DONE` | Successfully processed |
+| `FAILED` | Permanently failed; eligible for recall on source chain |
+| `RECALLED` | Recalled to the source chain |
+
+### `StatusReason`
+
+```solidity
+enum StatusReason {
+    INVOCATION_OK,
+    INVOCATION_PROHIBITED,
+    INVOCATION_FAILED,
+    OUT_OF_ETH_QUOTA
+}
+```
+
+Returned alongside `Status` from `processMessage` to explain why the status changed.
+
+## Events
+
+### `MessageSent`
+
+```solidity
+event MessageSent(bytes32 indexed msgHash, Message message);
+```
+
+Emitted when a message is sent. `msgHash` is the canonical identifier used throughout the bridge.
+
+### `MessageStatusChanged`
+
+```solidity
+event MessageStatusChanged(bytes32 indexed msgHash, Status status);
+```
+
+Emitted whenever a message's status transitions (e.g., `NEW → DONE`, `RETRIABLE → FAILED`).
+
+## How cross-chain messaging works
+
+```mermaid
+sequenceDiagram
+    participant Sender
+    participant BridgeL1 as Bridge (L1)
+    participant SS as SignalService
+    participant Relayer
+    participant BridgeL2 as Bridge (L2)
+    participant Receiver
+
+    Sender->>BridgeL1: sendMessage(message) + ETH
+    BridgeL1->>SS: sendSignal(msgHash)
+    BridgeL1-->>Sender: msgHash
+
+    Relayer->>BridgeL2: processMessage(message, proof)
+    BridgeL2->>SS: proveSignalReceived(srcChainId, bridge, msgHash, proof)
+    BridgeL2->>Receiver: onMessageInvocation(data)
+    BridgeL2-->>Relayer: fee payment
+```
+
+1. The sender calls `sendMessage`, depositing `value + fee` ETH. The bridge stores `msgHash` as a signal.
+2. A relayer (or the `destOwner`) monitors the source chain and generates a Merkle inclusion proof for `msgHash`.
+3. On the destination chain, `processMessage` verifies the proof against the signal service storage root, then invokes the message call.
+4. The relayer receives a portion of `fee` proportional to gas used. Any remainder is refunded to `destOwner`.
+
+## Receiving messages
+
+Contracts that want to receive bridge messages must implement `IMessageInvocable`:
+
+```solidity
+interface IMessageInvocable {
+    function onMessageInvocation(bytes calldata _data) external payable;
+}
+```
+
+Guard the function so it can only be called by the bridge:
+
+```solidity
+function onMessageInvocation(bytes calldata _data) external payable {
+    require(msg.sender == address(bridge), "not bridge");
+    IBridge.Context memory ctx = bridge.context();
+    // ctx.from is the original sender on the source chain
+    // ctx.srcChainId is the source chain
+}
+```
+
+## Gas constants
+
+| Constant | Value | Purpose |
+|---|---|---|
+| `GAS_RESERVE` | 800,000 | Deducted from `message.gasLimit` before forwarding to the invocation |
+| `GAS_OVERHEAD` | 120,000 | Estimated gas for proof verification and bookkeeping |
+| `RELAYER_MAX_PROOF_BYTES` | 200,000 | Maximum proof size accepted from non-`destOwner` callers |

@@ -1,0 +1,291 @@
+---
+title: "Event indexer"
+description: "Run the Taiko event indexer to track protocol events and expose them via a queryable HTTP API."
+---
+
+The event indexer watches the Taiko protocol contracts and stores emitted events in MySQL for querying via an HTTP API. It tracks protocol activity including block proposals, block proofs, bridge transfers, and NFT/ERC20 movements.
+
+Events indexed include:
+
+- `BlockProposed` — a new L2 block was proposed to the Inbox
+- `BlockVerified` — a proposed block was verified with a valid proof
+- Bridge `MessageSent` events
+- NFT and ERC20 transfer events (optional)
+
+The indexer exposes two subcommands: `indexer` (crawls and subscribes to chain events) and `api` (serves the HTTP API). You can run them in separate processes or together.
+
+## Prerequisites
+
+- [Go](https://go.dev/dl/) 1.21 or later
+- MySQL 8.0
+- A WebSocket RPC endpoint for the chain to index
+
+## Setup
+
+<Steps>
+  <Step title="Prepare MySQL">
+    The event indexer requires a running MySQL instance. You can start one with Docker:
+
+    ```bash
+    docker run -d \
+      --name eventindexer-db \
+      -e MYSQL_ROOT_PASSWORD=root \
+      -e MYSQL_DATABASE=eventindexer \
+      -p 3306:3306 \
+      mysql:8.0
+    ```
+  </Step>
+
+  <Step title="Run database migrations">
+    Apply the event indexer schema using goose:
+
+    ```bash
+    cd packages/eventindexer/migrations
+    goose mysql "root:root@tcp(localhost:3306)/eventindexer" up
+    ```
+  </Step>
+
+  <Step title="Build the binary">
+    From the `packages/eventindexer` directory:
+
+    ```bash
+    go build -o eventindexer ./cmd/
+    ```
+
+    Or run directly without building:
+
+    ```bash
+    go run cmd/main.go --help
+    ```
+  </Step>
+
+  <Step title="Configure environment variables">
+    Copy the default environment file and edit it:
+
+    ```bash
+    cp .default.env .env
+    ```
+
+    The indexer loads `.env` by default, or the file specified in `EVENTINDEXER_ENV_FILE`.
+
+    <CodeGroup>
+
+    ```env L1 indexer (.l1.env)
+    HTTP_PORT=4100
+    PROMETHEUS_HTTP_PORT=6063
+
+    # Database
+    DATABASE_USER=
+    DATABASE_PASSWORD=
+    DATABASE_NAME=eventindexer
+    DATABASE_HOST=localhost:3306
+    DATABASE_MAX_IDLE_CONNS=50
+    DATABASE_MAX_OPEN_CONNS=3000
+    DATABASE_CONN_MAX_LIFETIME_IN_MS=100000
+
+    # Chain
+    RPC_URL=wss://l1ws.katla.taiko.xyz
+    LAYER=l1
+
+    # Protocol contracts
+    L1_TAIKO_ADDRESS=0x62Acda3Ad15B382C32B2fB21BEAc9DfB95bbb02F
+    BRIDGE_ADDRESS=0xa9242c7A736910357384c8Fe92870B74f8cBE784
+    ASSIGNMENT_HOOK_ADDRESS=0xb190786090Fc4308c4C40808f3bEB55c4463c152
+    SHASTA_INBOX_ADDRESS=
+
+    # Indexing options
+    CORS_ORIGINS=*
+    BLOCK_BATCH_SIZE=100
+    CACHE_INTERVAL_IN_SECONDS=60
+    GENESIS_DATE=2023-12-27
+    REGENERATE=true
+    ```
+
+    ```env L2 indexer (.l2.env)
+    HTTP_PORT=4009
+    METRICS_HTTP_PORT=6067
+
+    # Database
+    DATABASE_USER=root
+    DATABASE_PASSWORD=root
+    DATABASE_NAME=eventindexer
+    DATABASE_HOST=localhost:3306
+    DATABASE_MAX_IDLE_CONNS=50
+    DATABASE_MAX_OPEN_CONNS=3000
+    DATABASE_CONN_MAX_LIFETIME_IN_MS=100000
+
+    # Chain
+    RPC_URL=wss://ws.mainnet.taiko.xyz
+    LAYER=l2
+
+    # Indexing options
+    CORS_ORIGINS=*
+    BLOCK_BATCH_SIZE=50
+    CACHE_INTERVAL_IN_SECONDS=60
+    INDEX_ERC20S=true
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Run the indexer">
+    Start the indexer subcommand:
+
+    ```bash
+    export EVENTINDEXER_ENV_FILE=./.env
+    ./eventindexer indexer
+    ```
+
+    The indexer starts from block 0 by default. Pass `--syncMode sync` to resume from the last indexed block.
+
+    To run with defaults from the current `.env`:
+
+    ```bash
+    go run cmd/main.go indexer
+    ```
+  </Step>
+
+  <Step title="Run the API server">
+    Start the HTTP API in a separate process:
+
+    ```bash
+    export EVENTINDEXER_ENV_FILE=./.env
+    ./eventindexer api
+    ```
+
+    The API server listens on `HTTP_PORT` (default `4101`).
+  </Step>
+</Steps>
+
+## Environment variable reference
+
+### Common (both subcommands)
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `DATABASE_USER` | Yes | — | MySQL username |
+| `DATABASE_PASSWORD` | Yes | — | MySQL password |
+| `DATABASE_NAME` | Yes | — | MySQL database name |
+| `DATABASE_HOST` | Yes | — | MySQL host and port (e.g. `localhost:3306`) |
+| `DATABASE_MAX_IDLE_CONNS` | No | `50` | Max idle database connections |
+| `DATABASE_MAX_OPEN_CONNS` | No | `200` | Max open database connections |
+| `DATABASE_CONN_MAX_LIFETIME_IN_MS` | No | `100000` | Connection max lifetime in milliseconds |
+| `METRICS_HTTP_PORT` | No | `6061` | Port for Prometheus metrics |
+| `LAYER` | No | `l1` | Which layer is being indexed: `l1` or `l2` |
+
+### Indexer-specific
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `RPC_URL` | Yes | — | WebSocket RPC URL for the chain to index |
+| `L1_TAIKO_ADDRESS` | No | — | Address of the `TaikoL1` contract |
+| `BRIDGE_ADDRESS` | No | — | Address of the `Bridge` contract |
+| `SHASTA_INBOX_ADDRESS` | No | — | Address of the Shasta `Inbox` contract |
+| `ASSIGNMENT_HOOK_ADDRESS` | No | — | Address of the `AssignmentHook` contract |
+| `BLOCK_BATCH_SIZE` | No | `10` | Number of blocks to fetch per batch |
+| `SUBSCRIPTION_BACKOFF_IN_SECONDS` | No | `30` | Backoff in seconds when resubscribing |
+| `SYNC_MODE` | No | `sync` | `sync` to resume from last block, `resync` to start from genesis |
+| `ETH_CLIENT_TIMEOUT` | No | `10` | Timeout in seconds for ETH client calls |
+| `INDEX_NFTS` | No | `false` | Whether to index NFT transfer events |
+| `INDEX_ERC20S` | No | `false` | Whether to index ERC20 transfer events |
+| `ONTAKE_FORK_HEIGHT` | No | `21134698` | Block number of the Ontake fork |
+| `PACAYA_FORK_HEIGHT` | No | `91134698` | Block number of the Pacaya fork |
+| `CACHE_INTERVAL_IN_SECONDS` | No | — | Interval in seconds for cache refresh |
+| `GENESIS_DATE` | No | — | Genesis date for chart data (e.g. `2023-12-27`) |
+| `REGENERATE` | No | — | Regenerate chart data on startup |
+
+### API-specific
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `HTTP_PORT` | No | `4101` | Port to serve the HTTP API on |
+| `CORS_ORIGINS` | No | — | Comma-separated list of allowed CORS origins |
+
+## API endpoints
+
+The event indexer exposes the following HTTP endpoints:
+
+### `GET /events`
+
+Returns protocol events filtered by address and event name.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `address` | Yes | Ethereum address to query |
+| `event` | Yes | Event name to filter by |
+
+```bash
+curl "http://localhost:4101/events?address=0xabc...&event=BlockProposed"
+```
+
+### `GET /blockProposedBy`
+
+Returns `BlockProposed` events for a given block ID.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `blockID` | Yes | Block ID to query |
+
+### `GET /blockProvenBy`
+
+Returns proof events for a given block ID.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `blockID` | Yes | Block ID to query |
+
+### `GET /assignedBlocks`
+
+Returns blocks assigned to a given prover address.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `address` | Yes | Prover address to query |
+
+### `GET /uniqueProposers`
+
+Returns the list of unique block proposers and their proposal counts.
+
+### `GET /uniqueProvers`
+
+Returns the list of unique provers and their proof counts.
+
+### `GET /nftsByAddress`
+
+Returns NFT balances for an address. Requires `INDEX_NFTS=true`.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `address` | Yes | Address to query |
+| `chainID` | Yes | Chain ID to query |
+
+### `GET /erc20sByAddress`
+
+Returns ERC20 balances for an address. Requires `INDEX_ERC20S=true`.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `address` | Yes | Address to query |
+| `chainID` | Yes | Chain ID to query |
+
+### `GET /chart/chartByTask`
+
+Returns time series data for charting protocol metrics.
+
+| Parameter | Required | Description |
+| --- | --- | --- |
+| `task` | Yes | Task name to query |
+| `start` | Yes | Start date (ISO 8601) |
+| `end` | Yes | End date (ISO 8601) |
+
+## Project structure
+
+| Path | Description |
+| --- | --- |
+| `cmd/` | Main entry point and CLI flag definitions |
+| `indexer/` | Chain crawling and event subscription logic |
+| `api/` | HTTP API server |
+| `pkg/repo/` | Database repository layer |
+| `pkg/http/` | Echo HTTP handlers |
+| `migrations/` | MySQL schema migrations |
+| `docs/` | Swagger API documentation |

@@ -1,0 +1,360 @@
+---
+title: "Inbox"
+description: "The core L1 contract that accepts block proposals, verifies batch proofs, and finalizes L2 state."
+---
+
+The `Inbox` contract is the heart of Taiko's based rollup on L1. It accepts block proposals from authorized proposers, verifies batch validity proofs submitted by provers, and advances the canonical L2 chain state. It also implements `IBondManager` and `IForcedInclusionStore`, making it the single entry point for all core protocol actions.
+
+<Info>
+  The Shasta `Inbox` is deployed at a separate address from the Pacaya inbox and is not an upgrade of the previous contract.
+</Info>
+
+## Interface
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IInbox {
+    function propose(bytes calldata _lookahead, bytes calldata _data) external;
+    function prove(bytes calldata _data, bytes calldata _proof) external;
+    function getConfig() external view returns (Config memory config_);
+    function getCoreState() external view returns (CoreState memory);
+    function getProposalHash(uint256 _proposalId) external view returns (bytes32 proposalHash_);
+}
+```
+
+## Functions
+
+### `propose`
+
+Proposes new L2 blocks to the rollup using blobs for data availability. Called once per Ethereum block to prevent ring-buffer exhaustion.
+
+```solidity
+function propose(bytes calldata _lookahead, bytes calldata _data) external;
+```
+
+<ParamField path="_lookahead" type="bytes" required>
+  Encoded lookahead payload forwarded to the `IProposerChecker` contract for preconfirmation window validation.
+</ParamField>
+
+<ParamField path="_data" type="bytes" required>
+  ABI-encoded `ProposeInput` struct containing the blob reference, optional deadline, and forced inclusion count.
+</ParamField>
+
+The function validates the proposer's authorization, checks their bond balance meets `minBond`, processes any due forced inclusions, then stores a proposal hash in the ring buffer and emits a `Proposed` event.
+
+<Warning>
+  Only one `propose` call is allowed per Ethereum block. A second call in the same block reverts with `CannotProposeInCurrentBlock`.
+</Warning>
+
+### `prove`
+
+Verifies a batch validity proof covering a contiguous range of proposals and finalizes them.
+
+```solidity
+function prove(bytes calldata _data, bytes calldata _proof) external;
+```
+
+<ParamField path="_data" type="bytes" required>
+  ABI-encoded `ProveInput` struct containing the `Commitment` with transition data for every proposal in the batch.
+</ParamField>
+
+<ParamField path="_proof" type="bytes" required>
+  The validity proof bytes passed directly to the configured `IProofVerifier`.
+</ParamField>
+
+The batch range may overlap with already-finalized proposals to handle race conditions between proof generation and submission. The function verifies parent block-hash continuity, processes liveness bond settlement for late proofs, syncs a checkpoint via the signal service, then calls `IProofVerifier.verifyProof`.
+
+<Note>
+  When a prover whitelist is active, only whitelisted provers may call `prove` until a proposal is older than `permissionlessProvingDelay`, after which proving is open to anyone.
+</Note>
+
+### `getConfig`
+
+Returns the immutable configuration parameters the contract was constructed with.
+
+```solidity
+function getConfig() external view returns (Config memory config_);
+```
+
+### `getCoreState`
+
+Returns the current mutable core state of the inbox.
+
+```solidity
+function getCoreState() external view returns (CoreState memory);
+```
+
+### `getProposalHash`
+
+Returns the stored hash for a given proposal ID from the ring buffer.
+
+```solidity
+function getProposalHash(uint256 _proposalId) external view returns (bytes32 proposalHash_);
+```
+
+<Warning>
+  Because proposal hashes are stored in a ring buffer of size `ringBufferSize`, older entries are overwritten. Always verify that the returned hash matches the expected proposal.
+</Warning>
+
+## Data structures
+
+### `Config`
+
+Immutable parameters set in the constructor. All timing values are in seconds and bond values are in gwei.
+
+<ResponseField name="proofVerifier" type="address">
+  The `IProofVerifier` contract that validates batch proofs.
+</ResponseField>
+
+<ResponseField name="proposerChecker" type="address">
+  The `IProposerChecker` contract that authorizes proposers and returns submission window end timestamps.
+</ResponseField>
+
+<ResponseField name="proverWhitelist" type="address">
+  Optional whitelist contract for permissioned proving. `address(0)` means proving is fully permissionless.
+</ResponseField>
+
+<ResponseField name="signalService" type="address">
+  The `ISignalService` contract used to save L2 checkpoints after proof finalization.
+</ResponseField>
+
+<ResponseField name="bondToken" type="address">
+  ERC-20 token used for liveness and minimum bonds.
+</ResponseField>
+
+<ResponseField name="minBond" type="uint64">
+  Minimum bond balance (in gwei) a proposer must hold to submit a proposal.
+</ResponseField>
+
+<ResponseField name="livenessBond" type="uint64">
+  Bond amount (in gwei) slashed from a proposer when their proposal is proven late. Half is credited to the prover; half is burned.
+</ResponseField>
+
+<ResponseField name="withdrawalDelay" type="uint48">
+  Seconds a proposer must wait after calling `requestWithdrawal` before the withdrawal is unrestricted.
+</ResponseField>
+
+<ResponseField name="provingWindow" type="uint48">
+  Seconds after a proposal's timestamp within which a proof must be submitted to be considered on-time.
+</ResponseField>
+
+<ResponseField name="permissionlessProvingDelay" type="uint48">
+  Seconds after which a whitelisted-only proof becomes permissionless. Must be greater than `provingWindow`.
+</ResponseField>
+
+<ResponseField name="maxProofSubmissionDelay" type="uint48">
+  Maximum allowed gap (in seconds) between consecutive on-time proofs. Shorter than the expected proposal cadence to prevent backlog growth.
+</ResponseField>
+
+<ResponseField name="ringBufferSize" type="uint48">
+  Number of slots in the proposal hash ring buffer. Limits how far ahead proposals can run ahead of finalization.
+</ResponseField>
+
+<ResponseField name="basefeeSharingPctg" type="uint8">
+  Percentage of L2 base fee directed to the block coinbase. The remainder accrues to the anchor contract.
+</ResponseField>
+
+<ResponseField name="forcedInclusionDelay" type="uint16">
+  Seconds after which a queued forced inclusion is considered due and must be processed.
+</ResponseField>
+
+<ResponseField name="forcedInclusionFeeInGwei" type="uint64">
+  Base fee (in gwei) charged per forced inclusion. Used as the starting point for dynamic fee calculation.
+</ResponseField>
+
+<ResponseField name="forcedInclusionFeeDoubleThreshold" type="uint64">
+  Queue depth at which the forced inclusion fee doubles.
+</ResponseField>
+
+<ResponseField name="permissionlessInclusionMultiplier" type="uint8">
+  Multiplier applied to `forcedInclusionDelay` to determine when a stale forced inclusion makes proposing permissionless.
+</ResponseField>
+
+### `Proposal`
+
+Represents a single accepted block proposal. A hash of this struct is stored in the ring buffer.
+
+<ResponseField name="id" type="uint48">
+  Monotonically increasing proposal identifier.
+</ResponseField>
+
+<ResponseField name="timestamp" type="uint48">
+  L1 block timestamp when the proposal was accepted.
+</ResponseField>
+
+<ResponseField name="endOfSubmissionWindowTimestamp" type="uint48">
+  Last timestamp at which the current preconfer has the exclusive right to propose. Zero for permissionless proposals.
+</ResponseField>
+
+<ResponseField name="proposer" type="address">
+  Address that submitted the proposal.
+</ResponseField>
+
+<ResponseField name="parentProposalHash" type="bytes32">
+  Hash of the immediately preceding proposal. Zero for the genesis proposal.
+</ResponseField>
+
+<ResponseField name="originBlockNumber" type="uint48">
+  L1 block number of the block preceding the one in which the proposal was accepted.
+</ResponseField>
+
+<ResponseField name="originBlockHash" type="bytes32">
+  `blockhash` of `originBlockNumber`.
+</ResponseField>
+
+<ResponseField name="basefeeSharingPctg" type="uint8">
+  Percentage of L2 base fee paid to coinbase, copied from config at proposal time.
+</ResponseField>
+
+<ResponseField name="sources" type="DerivationSource[]">
+  Array of derivation sources (regular blob slices or forced inclusions) that make up this proposal's L2 blocks.
+</ResponseField>
+
+### `ProposeInput`
+
+Input decoded from `_data` when calling `propose`.
+
+<ResponseField name="deadline" type="uint48">
+  Transaction inclusion deadline timestamp. The call reverts if `block.timestamp > deadline`. Set to `0` to disable.
+</ResponseField>
+
+<ResponseField name="blobReference" type="LibBlobs.BlobReference">
+  Reference to the EIP-4844 blob carrying the proposal's transaction data.
+</ResponseField>
+
+<ResponseField name="numForcedInclusions" type="uint16">
+  Number of queued forced inclusions the proposer wants to consume. Must be at least the number that are currently due.
+</ResponseField>
+
+### `Commitment`
+
+Data that a prover commits to when submitting a proof. Included in `ProveInput`.
+
+<ResponseField name="firstProposalId" type="uint48">
+  ID of the first proposal covered by this proof. May be less than or equal to `lastFinalizedProposalId` to handle races.
+</ResponseField>
+
+<ResponseField name="firstProposalParentBlockHash" type="bytes32">
+  Block hash of the parent of `firstProposalId`. Used to verify continuity with `CoreState.lastFinalizedBlockHash`.
+</ResponseField>
+
+<ResponseField name="lastProposalHash" type="bytes32">
+  Hash of the last proposal in the range, verified against the ring buffer.
+</ResponseField>
+
+<ResponseField name="actualProver" type="address">
+  The address that generated the proof. Receives half of any slashed liveness bond.
+</ResponseField>
+
+<ResponseField name="endBlockNumber" type="uint48">
+  L2 block number of the last block in the proven range, saved to the checkpoint.
+</ResponseField>
+
+<ResponseField name="endStateRoot" type="bytes32">
+  L2 state root at `endBlockNumber`, saved to the checkpoint.
+</ResponseField>
+
+<ResponseField name="transitions" type="Transition[]">
+  One entry per proposal in the range. Each transition carries the proposer address, timestamp, and end block hash for that proposal.
+</ResponseField>
+
+### `Transition`
+
+Per-proposal data inside a `Commitment`.
+
+<ResponseField name="proposer" type="address">
+  Address of the proposer for this proposal. Used in liveness bond settlement.
+</ResponseField>
+
+<ResponseField name="timestamp" type="uint48">
+  Timestamp of the proposal. Used to compute the proving window deadline.
+</ResponseField>
+
+<ResponseField name="blockHash" type="bytes32">
+  Ending L2 block hash for this proposal.
+</ResponseField>
+
+### `CoreState`
+
+Persisted rollup state. All five `uint48` fields (30 bytes) pack into a single storage slot.
+
+<ResponseField name="nextProposalId" type="uint48">
+  ID that will be assigned to the next proposal.
+</ResponseField>
+
+<ResponseField name="lastProposalBlockId" type="uint48">
+  L1 block number in which the most recent proposal was made. Enforces one proposal per L1 block.
+</ResponseField>
+
+<ResponseField name="lastFinalizedProposalId" type="uint48">
+  ID of the last proposal that has been finalized by a successful proof.
+</ResponseField>
+
+<ResponseField name="lastFinalizedTimestamp" type="uint48">
+  L1 timestamp when the last proposal was finalized.
+</ResponseField>
+
+<ResponseField name="lastCheckpointTimestamp" type="uint48">
+  L1 timestamp when the last checkpoint was saved to the signal service. Zero until the first successful `prove`.
+</ResponseField>
+
+<ResponseField name="lastFinalizedBlockHash" type="bytes32">
+  L2 block hash of the last finalized proposal. New proofs must chain off this value.
+</ResponseField>
+
+## Events
+
+### `Proposed`
+
+Emitted when a new proposal is accepted.
+
+```solidity
+event Proposed(
+    uint48 indexed id,
+    address indexed proposer,
+    bytes32 parentProposalHash,
+    uint48 endOfSubmissionWindowTimestamp,
+    uint8 basefeeSharingPctg,
+    DerivationSource[] sources
+);
+```
+
+### `Proved`
+
+Emitted when a proof is submitted and proposals are finalized.
+
+```solidity
+event Proved(
+    uint48 firstProposalId,
+    uint48 firstNewProposalId,
+    uint48 lastProposalId,
+    address indexed actualProver
+);
+```
+
+`firstNewProposalId` is the first ID that was not already finalized — it equals `firstProposalId + offset` where `offset` is how many proposals in the batch were already finalized before this proof arrived.
+
+## Liveness bond settlement
+
+When a proof is submitted, the inbox checks whether it arrived on time. The deadline is the later of:
+
+- `proposal.timestamp + provingWindow`
+- `lastFinalizedTimestamp + maxProofSubmissionDelay`
+
+If the proof arrives after this deadline, the proposer's liveness bond (`livenessBond` gwei) is slashed: 50% is credited to `actualProver` and 50% is burned (transferred to `address(0)`). Bond settlement only applies when the prover whitelist is **disabled**.
+
+## Errors
+
+| Error | Condition |
+|---|---|
+| `ActivationRequired` | `propose` called before `activate` sets `nextProposalId > 0` |
+| `CannotProposeInCurrentBlock` | More than one proposal attempted in the same L1 block |
+| `DeadlineExceeded` | `ProposeInput.deadline` is non-zero and has passed |
+| `EmptyBatch` | `Commitment.transitions` array is empty |
+| `InsufficientBond` | Proposer bond balance is below `minBond` |
+| `NotEnoughCapacity` | Ring buffer would overflow: too many unfinalized proposals |
+| `ParentBlockHashMismatch` | Commitment does not chain off `lastFinalizedBlockHash` |
+| `ProverNotWhitelisted` | Prover not on whitelist and `permissionlessProvingDelay` not elapsed |
+| `UnprocessedForcedInclusionIsDue` | Proposer did not include enough due forced inclusions |

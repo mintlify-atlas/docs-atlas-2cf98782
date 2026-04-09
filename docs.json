@@ -1,122 +1,100 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Taiko Alethia",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#ec1c9c",
+    "light": "#ec1c9c",
+    "dark": "#ec1c9c"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/23c83d41-d96a-4e3c-9e0f-f1c4e388aba6.png",
+  "logo": {
+    "light": "https://media.brand.dev/c4adfd6b-d924-4559-9f00-d032d0f08f64.svg",
+    "dark": "https://media.brand.dev/c4adfd6b-d924-4559-9f00-d032d0f08f64.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/taikoxyz/taiko-mono"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/taikoxyz/taiko-mono",
+      "twitter": "https://twitter.com/taikoxyz",
+      "discord": "https://discord.gg/aGZYtKqMjj"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Overview",
         "groups": [
           {
-            "group": "Getting started",
-            "pages": [
-              "index",
-              "quickstart",
-              "development"
-            ]
+            "group": "Introduction",
+            "pages": ["introduction", "architecture"]
           },
           {
-            "group": "Customization",
+            "group": "Protocol Concepts",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
-            ]
-          },
-          {
-            "group": "Writing content",
-            "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
-            ]
-          },
-          {
-            "group": "AI tools",
-            "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "concepts/based-rollup",
+              "concepts/block-derivation",
+              "concepts/proof-system",
+              "concepts/contestable-validity",
+              "concepts/bridging"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "Run a Node",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Getting Started",
             "pages": [
-              "api-reference/introduction"
+              "node/quickstart",
+              "node/prerequisites",
+              "node/network-reference"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Client Software",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "node/driver",
+              "node/proposer",
+              "node/prover"
+            ]
+          },
+          {
+            "group": "Bridge & Services",
+            "pages": [
+              "node/relayer",
+              "node/event-indexer"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Smart Contracts",
+        "groups": [
+          {
+            "group": "Core Contracts",
+            "pages": [
+              "contracts/inbox",
+              "contracts/bond-manager",
+              "contracts/bridge",
+              "contracts/l2-anchor"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "contracts/deploying-protocol",
+              "contracts/contract-addresses"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

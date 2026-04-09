@@ -1,0 +1,260 @@
+---
+title: "Deploying the Protocol"
+description: "Step-by-step guide for deploying the Taiko Based Contestable Rollup protocol on L1 and L2."
+---
+
+The Taiko protocol is deployed across two layers. L2 contracts are embedded into a genesis block first, and then the L1 contracts are deployed via a Foundry script that references the genesis block hash and L2 contract addresses.
+
+The general flow is:
+
+1. Generate a `genesis.json` for the L2 network.
+2. Initialize `taiko-geth` with the genesis block.
+3. Deploy the L1 contracts using `DeployProtocolOnL1.s.sol`.
+
+## Prerequisites
+
+Before you begin, ensure the following tools are installed and up to date:
+
+- [Foundry](https://book.getfoundry.sh/) — Foundry is updated automatically during `pnpm install` to the version pinned in `.tool-versions`.
+- [pnpm](https://pnpm.io/)
+- [Docker](https://www.docker.com/) — required for genesis validation with `taiko-geth`.
+
+Install all dependencies from the repository root:
+
+```bash
+pnpm install
+```
+
+<Steps>
+
+<Step title="Generate the L2 Genesis Block">
+
+The L2 contracts are pre-deployed by constructing a genesis block. The genesis generator reads a configuration file and produces allocation JSON files for `taiko-geth`.
+
+**Create the genesis configuration file** at `./test/genesis/data/genesis_config.js`:
+
+```javascript
+module.exports = {
+  contractOwner: "0xDf08F82De32B8d460adbE8D72043E3a7e25A3B39",
+  chainId: 167,
+  seedAccounts: [
+    { "0xDf08F82De32B8d460adbE8D72043E3a7e25A3B39": 1024 },
+    { "0x79fcdef22feed20eddacbb2587640e45491b757f": 1024 },
+  ],
+  l1ChainId: 31337,
+  ownerSecurityCouncil: "0xDf08F82De32B8d460adbE8D72043E3a7e25A3B39",
+  ownerTimelockController: "0xDf08F82De32B8d460adbE8D72043E3a7e25A3B39",
+  param1559: {
+    gasExcess: 1,
+  },
+  predeployERC20: true,
+};
+```
+
+**Compile L2 contracts and run the genesis generator:**
+
+```bash
+pnpm compile:l2
+pnpm genesis:gen
+```
+
+This writes two files to `./test/genesis/data/`:
+
+| File | Description |
+|------|-------------|
+| `l2_genesis_alloc.json` | The `alloc` field for the L2 genesis block |
+| `l2_genesis_storage_layout.json` | Storage layout of pre-deployed contracts |
+
+**Validate genesis data** (uses Docker and `taiko-geth`):
+
+```bash
+pnpm genesis:test
+```
+
+This runs a simulation and generates `genesis.json` in `./test/genesis/data/`.
+
+</Step>
+
+<Step title="Initialize taiko-geth with the Genesis Block">
+
+Create a `genesis.json` based on `l2_genesis_alloc.json` following the [geth private network guide](https://geth.ethereum.org/docs/fundamentals/private-network#creating-genesis-block). Then initialize and start `taiko-geth`:
+
+```bash
+geth --datadir ~/taiko-l2-network/node init test/layer2/genesis/data/genesis.json
+
+geth --datadir ~/taiko-l2-network/node \
+  --networkid 167 \
+  --http \
+  --http.addr 127.0.0.1 \
+  --http.port 8552 \
+  --http.corsdomain "*"
+```
+
+**Retrieve the genesis block hash** by attaching to the node:
+
+```bash
+geth attach ~/taiko-l2-network/node/geth.ipc
+```
+
+Then in the geth console:
+
+```bash
+eth.getBlock(0)
+```
+
+Copy the `hash` field from the output. You will need this value as `L2_GENESIS_HASH` in the next step.
+
+</Step>
+
+<Step title="Compile L1 Contracts">
+
+Compile and verify the storage layout for the L1 contracts:
+
+```bash
+pnpm compile:l1
+pnpm layout:l1
+```
+
+To compile both layers at once:
+
+```bash
+pnpm compile
+pnpm layout
+```
+
+<Warning>
+Always run `pnpm layout` before and after changes to any upgradeable contract to verify storage layout compatibility. Modifying storage variable ordering in an upgradeable contract is a critical bug.
+</Warning>
+
+</Step>
+
+<Step title="Start a Local L1 Network (Local Testing Only)">
+
+For local testing, start an Anvil node with the Cancun hardfork:
+
+```bash
+anvil --hardfork cancun
+```
+
+Anvil exposes an RPC at `http://localhost:8545` by default and provides pre-funded test accounts.
+
+</Step>
+
+<Step title="Configure Environment Variables">
+
+The deployment script (`DeployProtocolOnL1.s.sol`) reads its configuration from environment variables. Set the following before deploying:
+
+| Variable | Description |
+|----------|-------------|
+| `PRIVATE_KEY` | Deployer private key |
+| `L2_CHAIN_ID` | Chain ID of the L2 network |
+| `L2_GENESIS_HASH` | Genesis block hash from Step 2 |
+| `TAIKO_TOKEN` | Address of the TAIKO token (or zero for fresh deploy) |
+| `TAIKO_ANCHOR_ADDRESS` | Address of the L2 anchor contract |
+| `L2_SIGNAL_SERVICE` | Address of the L2 signal service |
+| `CONTRACT_OWNER` | Owner address for deployed contracts |
+| `SECURITY_COUNCIL` | Address of the security council |
+| `SHARED_RESOLVER` | Shared resolver address (or zero for fresh deploy) |
+| `DUMMY_VERIFIERS` | Set `true` for local testing |
+| `PAUSE_BRIDGE` | Set `true` to deploy bridge in paused state |
+
+For a full local test deployment, the script `script/layer1/core/deploy_protocol_on_l1.sh` pre-configures all variables with Anvil defaults.
+
+</Step>
+
+<Step title="Deploy L1 Contracts">
+
+**For local testing**, use the convenience script which sets all required environment variables and targets the local Anvil node:
+
+```bash
+pnpm test:deploy:l1
+```
+
+This runs `script/layer1/core/deploy_protocol_on_l1.sh`, which executes two Foundry scripts in sequence:
+
+1. `DeployTaikoToken.s.sol` — deploys the TAIKO token
+2. `DeployProtocolOnL1.s.sol` — deploys the full protocol stack
+
+**To run the deployment script directly** against any RPC endpoint:
+
+```bash
+FOUNDRY_PROFILE="layer1" forge script ./script/layer1/core/DeployProtocolOnL1.s.sol:DeployProtocolOnL1 \
+    --fork-url <RPC_URL> \
+    --broadcast \
+    --ffi \
+    -vvvv \
+    --private-key $PRIVATE_KEY \
+    --block-gas-limit 200000000
+```
+
+The script deploys the following components:
+
+- `SharedResolver` / `RollupAddressResolver` — contract discovery
+- `SignalService` — cross-chain signal passing
+- `Bridge`, `ERC20Vault`, `ERC721Vault`, `ERC1155Vault` — asset bridging
+- `Inbox` — the core rollup inbox (propose, prove, finalize)
+- `ProverWhitelist` — proof submission access control
+- SGX, RISC0, and SP1 verifiers
+- `AutomataDcapV3Attestation` — TEE attestation (SGX)
+
+<Note>
+For Shasta-specific deployments, see `script/layer1/core/DeployShastaContracts.s.sol`. Network-specific deployment scripts for Hoodi and mainnet are at `DeployShastaHoodi.s.sol` and `DeployShastaMainnet.s.sol`.
+</Note>
+
+</Step>
+
+<Step title="Verify Storage Layout">
+
+After any deployment or upgrade, verify that storage layouts have not changed in ways that could corrupt state:
+
+```bash
+pnpm layout
+```
+
+For individual layers:
+
+```bash
+pnpm layout:l1   # L1 contracts only
+pnpm layout:l2   # L2 contracts only
+```
+
+Layout reports are generated by `script/gen-layouts.sh` and written to the project output directory.
+
+</Step>
+
+</Steps>
+
+## Running Tests
+
+```bash
+pnpm test        # All tests
+pnpm test:l1     # L1 tests only
+pnpm test:l2     # L2 tests only
+```
+
+For Shasta inbox tests specifically:
+
+```bash
+forge test --match-path "test/layer1/shasta/inbox/*"
+```
+
+## Code Formatting
+
+Before committing, format all Solidity files:
+
+```bash
+pnpm fmt:sol
+```
+
+## Deployment Script Reference
+
+| Script | Purpose |
+|--------|---------|
+| `script/layer1/core/DeployProtocolOnL1.s.sol` | Full L1 protocol deployment |
+| `script/layer1/core/DeployTaikoToken.s.sol` | TAIKO token deployment |
+| `script/layer1/core/DeployShastaContracts.s.sol` | Shasta-specific contracts |
+| `script/layer1/core/DeployShastaHoodi.s.sol` | Hoodi testnet deployment |
+| `script/layer1/core/DeployShastaMainnet.s.sol` | Mainnet deployment |
+| `script/layer1/core/UpgradeShastaContracts.s.sol` | Upgrade Shasta L1 contracts |
+| `script/layer2/DeployShastaL2Contracts.s.sol` | Shasta L2 contracts |
+| `script/layer2/PostGenesisConfig.s.sol` | Post-genesis L2 configuration |

@@ -1,0 +1,197 @@
+---
+title: "Quickstart"
+description: "Build and run a Taiko Alethia node from source in minutes."
+---
+
+Taiko Alethia is a based rollup on Ethereum. The client software provides three sub-commands that map to distinct network roles:
+
+| Sub-command | Role |
+|---|---|
+| `driver` | Syncs L2 blocks by deriving them from L1 calldata/blobs and driving the execution engine |
+| `proposer` | Submits batches of L2 transactions to the L1 Inbox contract |
+| `prover` | Generates and submits validity proofs (SGX, RISC Zero, SP1) via the Raiko host |
+
+Most operators start with the **driver** — it lets you run a read-only Taiko node that follows the canonical chain without requiring a funded wallet or proof infrastructure.
+
+<Info>
+Before continuing, complete the steps in [Prerequisites](/node/prerequisites). You will need a running L1 node, an L1 beacon node, and a `taiko-geth` execution engine.
+</Info>
+
+## Build the client
+
+<Tabs>
+  <Tab title="Go (taiko-client)">
+    The Go client requires Go 1.26 or later and CGO enabled.
+
+    <Steps>
+      <Step title="Clone the repository">
+        ```bash
+        git clone https://github.com/taikoxyz/taiko-mono.git
+        cd taiko-mono/packages/taiko-client
+        ```
+      </Step>
+
+      <Step title="Build the binary">
+        ```bash
+        make build
+        ```
+
+        This compiles `bin/taiko-client` with embedded Git metadata using:
+
+        ```bash
+        GO111MODULE=on CGO_CFLAGS="-O -D__BLST_PORTABLE__" \
+          CGO_CFLAGS_ALLOW="-O -D__BLST_PORTABLE__" \
+          go build -v -o bin/taiko-client cmd/main.go
+        ```
+      </Step>
+
+      <Step title="Verify the build">
+        ```bash
+        bin/taiko-client --help
+        ```
+
+        You should see the three sub-commands listed: `driver`, `proposer`, and `prover`.
+      </Step>
+    </Steps>
+  </Tab>
+
+  <Tab title="Rust (taiko-client-rs)">
+    The Rust client is an alternative implementation targeting Shasta and later protocol forks. It requires Rust 1.88 or later.
+
+    <Steps>
+      <Step title="Clone the repository">
+        ```bash
+        git clone https://github.com/taikoxyz/taiko-mono.git
+        cd taiko-mono/packages/taiko-client-rs
+        ```
+      </Step>
+
+      <Step title="Build the release binary">
+        ```bash
+        cargo build --release
+        ```
+
+        The binary is written to `target/release/taiko-client`.
+      </Step>
+
+      <Step title="Verify the build">
+        ```bash
+        ./target/release/taiko-client --help
+        ```
+      </Step>
+    </Steps>
+  </Tab>
+</Tabs>
+
+## Run the driver
+
+The driver is the simplest starting point. It keeps your local `taiko-geth` in sync with the canonical Taiko chain.
+
+<Steps>
+  <Step title="Generate a JWT secret">
+    The driver communicates with `taiko-geth` over the authenticated Engine API and requires a shared JWT secret:
+
+    ```bash
+    openssl rand -hex 32 > /path/to/jwt.hex
+    ```
+
+    Use the same file path when starting `taiko-geth` (`--authrpc.jwtsecret`).
+  </Step>
+
+  <Step title="Start the driver">
+    <Tabs>
+      <Tab title="Using flags">
+        ```bash
+        bin/taiko-client driver \
+          --l1.ws wss://your-l1-node:8546 \
+          --l1.beacon http://your-beacon-node:5052 \
+          --l2.ws ws://localhost:8546 \
+          --l2.auth http://localhost:8551 \
+          --jwtSecret /path/to/jwt.hex \
+          --inbox 0x6f21C543a4aF5189eBdb0723827577e1EF57ef1f \
+          --taikoAnchor 0x1670000000000000000000000000000000010001
+        ```
+      </Tab>
+
+      <Tab title="Using environment variables">
+        ```bash
+        export L1_WS=wss://your-l1-node:8546
+        export L1_BEACON=http://your-beacon-node:5052
+        export L2_WS=ws://localhost:8546
+        export L2_AUTH=http://localhost:8551
+        export JWT_SECRET=/path/to/jwt.hex
+        export INBOX=0x6f21C543a4aF5189eBdb0723827577e1EF57ef1f
+        export TAIKO_ANCHOR=0x1670000000000000000000000000000000010001
+
+        bin/taiko-client driver
+        ```
+      </Tab>
+    </Tabs>
+
+    <Note>
+      The `--inbox` value above is the Shasta fork Inbox address on Ethereum mainnet. The `--taikoAnchor` address is the pre-deployed L2 anchor. For all network addresses, see [Network reference](/node/network-reference).
+    </Note>
+  </Step>
+
+  <Step title="Enable P2P sync (optional)">
+    For faster initial sync, enable P2P block syncing. You must provide a checkpoint URL pointing to a trusted, already-synced L2 node:
+
+    ```bash
+    bin/taiko-client driver \
+      --l1.ws wss://your-l1-node:8546 \
+      --l1.beacon http://your-beacon-node:5052 \
+      --l2.ws ws://localhost:8546 \
+      --l2.auth http://localhost:8551 \
+      --jwtSecret /path/to/jwt.hex \
+      --inbox 0x6f21C543a4aF5189eBdb0723827577e1EF57ef1f \
+      --taikoAnchor 0x1670000000000000000000000000000000010001 \
+      --p2p.sync \
+      --p2p.checkPointSyncUrl http://trusted-taiko-node:8545
+    ```
+
+    P2P sync times out after 1 hour by default (`--p2p.syncTimeout`). Once the timeout is reached, the driver falls back to inserting blocks one by one from L1.
+  </Step>
+</Steps>
+
+## Key flags reference
+
+### Common flags (all sub-commands)
+
+| Flag | Env var | Required | Description |
+|---|---|---|---|
+| `--l1.ws` | `L1_WS` | Yes | WebSocket RPC endpoint of an L1 Ethereum node |
+| `--inbox` | `INBOX` | Yes | Inbox contract address |
+| `--taikoAnchor` | `TAIKO_ANCHOR` | Yes | Taiko anchor contract address |
+| `--verbosity` | `VERBOSITY` | No | Log level: 0=silent … 5=detail (default 3) |
+| `--metrics` | `METRICS` | No | Enable Prometheus metrics (default port 6060) |
+| `--rpc.timeout` | `RPC_TIMEOUT` | No | RPC call timeout (default 12s) |
+
+### Driver-specific flags
+
+| Flag | Env var | Required | Description |
+|---|---|---|---|
+| `--l1.beacon` | `L1_BEACON` | Yes* | HTTP endpoint of the L1 beacon node |
+| `--l2.ws` | `L2_WS` | Yes | WebSocket endpoint of the L2 execution engine |
+| `--l2.auth` | `L2_AUTH` | Yes | Authenticated Engine API endpoint |
+| `--jwtSecret` | `JWT_SECRET` | Yes | Path to the JWT secret file |
+| `--p2p.sync` | `P2P_SYNC` | No | Enable P2P block syncing |
+| `--p2p.checkPointSyncUrl` | `P2P_CHECK_POINT_SYNC_URL` | No | Trusted L2 node endpoint for checkpoint sync |
+| `--blob.server` | `BLOB_SERVER` | Yes* | Blob sidecar storage server URL |
+
+<Note>
+Either `--l1.beacon` or `--blob.server` must be provided. If you do not have a beacon node, you can point `--blob.server` to an archival blob storage service.
+</Note>
+
+## Next steps
+
+<CardGroup cols={3}>
+  <Card title="Driver" icon="server" href="/node/driver">
+    Detailed driver configuration, sync modes, and metrics.
+  </Card>
+  <Card title="Proposer" icon="upload" href="/node/proposer">
+    Run a proposer to submit L2 transaction batches to L1.
+  </Card>
+  <Card title="Prover" icon="shield-check" href="/node/prover">
+    Run a prover to generate and submit validity proofs.
+  </Card>
+</CardGroup>

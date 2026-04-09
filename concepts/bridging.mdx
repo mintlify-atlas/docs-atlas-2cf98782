@@ -1,0 +1,168 @@
+---
+title: "Bridging"
+description: "How Taiko's signal service enables trustless cross-chain message passing between L1 and L2 using Merkle proof verification, and how multi-hop bridging extends this to L3 and beyond."
+---
+
+Taiko's bridge is trustless — it does not rely on a multisig or oracle. Instead, it uses a **signal service** and **Merkle proof verification** to prove that a message was sent on one chain by verifying it against a synced state root on another chain.
+
+## Signal service
+
+The signal service is a special contract deployed on both L1 and L2. When a message is sent, the signal service writes a `1` to a deterministic storage slot:
+
+```solidity
+function _sendSignal(address sender, bytes32 signal) internal returns (bytes32 slot) {
+    if (signal == 0) revert SS_INVALID_VALUE();
+    slot = getSignalSlot(uint64(block.chainid), sender, signal);
+    assembly {
+        sstore(slot, 1)
+    }
+}
+
+function getSignalSlot(
+    uint64  chainId,
+    address app,
+    bytes32 signal
+) public pure returns (bytes32) {
+    return keccak256(abi.encodePacked("SIGNAL", chainId, app, signal));
+}
+```
+
+This storage write is the on-chain record of the signal. Once the chain's state root is synchronized to another chain, any party can verify the signal by presenting a Merkle proof against that state root.
+
+## L1 ↔ L2 state root synchronization
+
+Taiko's core protocol (the `Inbox` contract on L1 and the `Anchor` contract on L2) automatically synchronizes state roots between L1 and L2. After each L2 block is anchored, the L1 state root is available on L2 and vice versa.
+
+When chain A's state root is synced to chain B, the signal service on chain B sends a **special sync signal** that incorporates chain A's block ID:
+
+```
+syncSignal = keccak256(abi.encode(chainId, "STATE_ROOT", stateRoot))
+```
+
+This means any Merkle proof generated against chain A's state can be verified on chain B using only chain B's signal service — no external oracle needed.
+
+## Verifying bridged messages
+
+### One-hop bridging (L1 → L2)
+
+To verify that an application on L1 sent a message on L2:
+
+<Steps>
+  <Step title="Compute the storage slot">
+    Derive the storage slot from the message sender address and signal value using `getSignalSlot`.
+  </Step>
+  <Step title="Generate a Merkle proof on L1">
+    Query an L1 node for a full Merkle proof (account proof + storage proof) for the signal
+    service's storage slot.
+  </Step>
+  <Step title="Verify on L2">
+    Submit the proof to L2's signal service. The signal service checks that L1's state root has
+    already been synced, then verifies the storage proof against that state root.
+  </Step>
+</Steps>
+
+<Info>
+  A **full Merkle proof** comprises an account proof and a storage proof. If the signal service's
+  storage root (signal root) is already known on the target chain, only a storage proof is needed.
+</Info>
+
+### Multi-hop bridging (L1 → L2 → L3)
+
+For a 2-hop bridge (for example, L1 → L2 → L3), two Merkle proofs are required:
+
+1. A proof that the signal was sent on L1 (against L1's signal service at `0x1000A`)
+2. A proof that L1's state root was synced to L2's signal service
+
+The signal service addresses for L1 and L2 must both be verified. L3's signal service address does not need external verification — the verification runs inside L3's own signal service contract.
+
+<Note>
+  If you deploy additional chains using the Taiko protocol, you automatically get a chain of
+  synced state roots between them. L3 can bridge trustlessly to L1 using this mechanism.
+</Note>
+
+## Caching for gas efficiency
+
+Multi-hop proofs can be expensive. Caching lets you cache intermediate state roots or signal roots on the destination chain so that future verifications skip intermediate hops.
+
+Caching is opt-in and configured per hop. For a 2-hop example (L1 → L2 → L3):
+
+- **L1 state root on L3**: Enables direct L1→L3 verification for any message included before or at that state root
+- **L2 signal root on L3**: Enables L1→L3 verification using one full L1 proof + one L2 storage proof
+
+Cache signals are generated as:
+
+```solidity
+function signalForChainData(
+    uint64  chainId,
+    bytes32 kind,   // "STATE_ROOT" or "SIGNAL_ROOT"
+    bytes32 data
+) public pure returns (bytes32) {
+    return keccak256(abi.encode(chainId, kind, data));
+}
+```
+
+<Tabs>
+  <Tab title="Both roots cached">
+    If both L1's state root and L2's signal root are cached on L3, two additional signals are
+    written to L3's signal service. Future verifications for any L1 message up to that state
+    root only need a single storage proof against the cached root.
+  </Tab>
+  <Tab title="Only L2 signal root cached">
+    One full Merkle proof for L1 and one storage proof for L2 are needed. The L2 state root was
+    already auto-relayed to L3 by the protocol and cannot be re-cached — only the signal root
+    can be cached for the last hop.
+  </Tab>
+  <Tab title="No caching">
+    The default. Each verification requires the full proof chain: account proof + storage proof
+    for every intermediate hop. More expensive but requires no prior setup.
+  </Tab>
+</Tabs>
+
+## Message lifecycle
+
+<Steps>
+  <Step title="Send">
+    The sender calls the bridge contract on the source chain with the message payload. The bridge
+    calls `_sendSignal` on the source chain's signal service, writing the signal to storage.
+  </Step>
+  <Step title="State root sync">
+    Taiko's protocol automatically relays the source chain's state root to the destination chain
+    as part of normal block production (via `Anchor.anchorV4` on L2, or the signal service
+    sync mechanism on L1).
+  </Step>
+  <Step title="Relay">
+    A relayer (or anyone) generates the required Merkle proof(s) from the source chain and
+    submits them to the destination bridge contract.
+  </Step>
+  <Step title="Process">
+    The destination bridge contract calls the signal service to verify the proof, then executes
+    the message payload. The signal is marked as processed to prevent replay.
+  </Step>
+</Steps>
+
+<Warning>
+  Relaying is permissionless — anyone can submit the Merkle proof. However, the message is only
+  executed once. If the relayer submits an invalid proof, the transaction reverts and the message
+  remains unprocessed for a valid relayer to retry.
+</Warning>
+
+## Trust model
+
+| Property | Value |
+|---|---|
+| Proof type | Cryptographic Merkle proof (no oracle) |
+| Trust assumption | Ethereum consensus (same as L1 finality) |
+| Replay protection | Signal is written once; second execution reverts |
+| Censorship resistance | Relaying is permissionless — anyone can relay |
+| Multi-hop support | Yes, with optional intermediate root caching |
+
+## Related concepts
+
+<CardGroup cols={2}>
+  <Card title="Block derivation" icon="layers" href="/concepts/block-derivation">
+    How anchor transactions sync L1 state roots into each L2 block.
+  </Card>
+  <Card title="Based rollup" icon="link" href="/concepts/based-rollup">
+    The sequencing model that underpins the bridge's liveness guarantees.
+  </Card>
+</CardGroup>

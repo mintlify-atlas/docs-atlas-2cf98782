@@ -1,0 +1,69 @@
+---
+title: "Welcome to Taiko Alethia"
+description: "The first based rollup on Ethereum — a type-1 ZK-EVM with native Ethereum equivalence and trustless block verification."
+---
+
+Taiko Alethia is an Ethereum-equivalent Layer 2 rollup that uses L1 validators to sequence blocks (based rollup architecture) and a contestable validity proof system to finalize them. Unlike sequencer-based rollups, Taiko has no centralized sequencer — Ethereum validators propose L2 blocks directly, inheriting Ethereum's liveness and censorship resistance guarantees.
+
+<CardGroup cols={2}>
+  <Card title="Architecture Overview" icon="sitemap" href="/architecture">
+    Understand how Taiko's based rollup design fits together — nodes, provers, contracts, and the bridge.
+  </Card>
+  <Card title="Protocol Concepts" icon="book" href="/concepts/based-rollup">
+    Dive into the core ideas: based sequencing, proof tiers, contestable validity, and block derivation.
+  </Card>
+  <Card title="Run a Node" icon="server" href="/node/quickstart">
+    Get a Taiko node up and running. Covers the driver, proposer, and prover in minutes.
+  </Card>
+  <Card title="Smart Contracts" icon="file-code" href="/contracts/inbox">
+    Explore the on-chain protocol — Inbox, BondManager, Bridge, and L2 Anchor contracts.
+  </Card>
+</CardGroup>
+
+## What makes Taiko unique
+
+<CardGroup cols={2}>
+  <Card title="Based Rollup" icon="link" href="/concepts/based-rollup">
+    Ethereum L1 validators sequence L2 blocks. No separate sequencer, no sequencer risk.
+  </Card>
+  <Card title="Type-1 ZK-EVM" icon="ethereum" href="/concepts/proof-system">
+    Full Ethereum equivalence — any Ethereum contract or tool works on Taiko without modification.
+  </Card>
+  <Card title="Contestable Validity Proofs" icon="shield-check" href="/concepts/contestable-validity">
+    Multi-tier proof system with SGX and ZK proofs. Provers can contest and escalate invalid state transitions.
+  </Card>
+  <Card title="Native Bridge" icon="bridge" href="/concepts/bridging">
+    Trustless cross-chain messaging via a signal service with cryptographic Merkle proof verification.
+  </Card>
+</CardGroup>
+
+## Quick navigation
+
+<Steps>
+  <Step title="Read the architecture overview">
+    Start with [Architecture](/architecture) to understand how all the components — driver, proposer, prover, and smart contracts — interact.
+  </Step>
+  <Step title="Understand the protocol">
+    Learn about [based rollup design](/concepts/based-rollup), [block derivation](/concepts/block-derivation), and the [proof system](/concepts/proof-system).
+  </Step>
+  <Step title="Run a node">
+    Follow the [quickstart guide](/node/quickstart) to run a Taiko node. Choose to run a driver, proposer, or prover.
+  </Step>
+  <Step title="Explore the contracts">
+    Review the [Inbox contract](/contracts/inbox) — the core on-chain entry point for proposals and proofs.
+  </Step>
+</Steps>
+
+## Community & support
+
+<CardGroup cols={3}>
+  <Card title="GitHub" icon="github" href="https://github.com/taikoxyz/taiko-mono">
+    Source code, issues, and contributions
+  </Card>
+  <Card title="Discord" icon="discord" href="https://discord.gg/aGZYtKqMjj">
+    Developer community and support
+  </Card>
+  <Card title="Twitter" icon="twitter" href="https://twitter.com/taikoxyz">
+    News and announcements
+  </Card>
+</CardGroup>

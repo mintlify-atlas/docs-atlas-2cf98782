@@ -1,0 +1,217 @@
+---
+title: "Bond Manager"
+description: "Manages liveness and minimum bond deposits, withdrawals, and slashing for proposers and provers."
+---
+
+Bond management is implemented directly in the `Inbox` contract, which implements the `IBondManager` interface. Proposers must maintain a sufficient bond balance to submit proposals. When proofs arrive late, the proposer's liveness bond is slashed to incentivize timely proving.
+
+<Info>
+  Bond amounts are denominated in **gwei** in all function parameters and struct fields, but the underlying ERC-20 token uses 18 decimal places. The contract converts internally using `amount * 1 gwei`.
+</Info>
+
+## Interface
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+interface IBondManager {
+    function deposit(uint64 _amount) external;
+    function depositTo(address _recipient, uint64 _amount) external;
+    function withdraw(address _to, uint64 _amount) external;
+    function requestWithdrawal() external;
+    function cancelWithdrawal() external;
+    function getBond(address _address) external view returns (Bond memory bond_);
+}
+```
+
+## Functions
+
+### `deposit`
+
+Deposits bond tokens for the caller. Also cancels any pending withdrawal request the caller may have.
+
+```solidity
+function deposit(uint64 _amount) external;
+```
+
+<ParamField path="_amount" type="uint64" required>
+  Amount to deposit, denominated in gwei.
+</ParamField>
+
+The caller must have approved the Inbox contract to spend at least `_amount * 1e9` bond tokens before calling this function.
+
+### `depositTo`
+
+Deposits bond tokens and credits a specific recipient rather than the caller. Does **not** cancel the recipient's pending withdrawal, even if the caller and recipient are the same address.
+
+```solidity
+function depositTo(address _recipient, uint64 _amount) external;
+```
+
+<ParamField path="_recipient" type="address" required>
+  Address to credit the bond to. Must be non-zero.
+</ParamField>
+
+<ParamField path="_amount" type="uint64" required>
+  Amount to deposit, denominated in gwei.
+</ParamField>
+
+### `withdraw`
+
+Withdraws bond tokens from the caller's balance to a specified recipient.
+
+```solidity
+function withdraw(address _to, uint64 _amount) external;
+```
+
+<ParamField path="_to" type="address" required>
+  Recipient address for the withdrawn tokens. Must be non-zero.
+</ParamField>
+
+<ParamField path="_amount" type="uint64" required>
+  Amount to withdraw, denominated in gwei.
+</ParamField>
+
+Withdrawal rules:
+
+- If no `requestWithdrawal` has been made, or the withdrawal delay has not elapsed, the caller's remaining balance must be at least `minBond` after the deduction.
+- If the full balance is withdrawn, any pending withdrawal request is automatically cleared.
+- If `_amount` exceeds the balance, the entire balance is withdrawn.
+
+<Warning>
+  Accounts with a pending withdrawal request cannot propose blocks. Call `cancelWithdrawal` to restore proposing eligibility without withdrawing.
+</Warning>
+
+### `requestWithdrawal`
+
+Starts the withdrawal delay timer. The caller cannot perform bond-restricted actions (such as proposing) after requesting withdrawal.
+
+```solidity
+function requestWithdrawal() external;
+```
+
+After `withdrawalDelay` seconds have elapsed, the caller can withdraw any amount without the `minBond` floor restriction.
+
+### `cancelWithdrawal`
+
+Cancels a pending withdrawal request and reactivates the account for bond-restricted actions.
+
+```solidity
+function cancelWithdrawal() external;
+```
+
+Can be called at any point during or after the delay period, as long as the withdrawal has not been completed.
+
+### `getBond`
+
+Returns the current bond state for an address.
+
+```solidity
+function getBond(address _address) external view returns (Bond memory bond_);
+```
+
+<ParamField path="_address" type="address" required>
+  Address to query.
+</ParamField>
+
+## Data structures
+
+### `Bond`
+
+Packed into a single 32-byte storage slot.
+
+<ResponseField name="balance" type="uint64">
+  Current bond balance in gwei.
+</ResponseField>
+
+<ResponseField name="withdrawalRequestedAt" type="uint48">
+  Unix timestamp when `requestWithdrawal` was called. `0` means the account is active (no pending withdrawal).
+</ResponseField>
+
+## Events
+
+### `BondDeposited`
+
+```solidity
+event BondDeposited(address indexed depositor, address indexed recipient, uint64 amount);
+```
+
+Emitted on every successful `deposit` or `depositTo` call.
+
+### `BondWithdrawn`
+
+```solidity
+event BondWithdrawn(address indexed account, uint64 amount);
+```
+
+Emitted on every successful `withdraw` call.
+
+### `WithdrawalRequested`
+
+```solidity
+event WithdrawalRequested(address indexed account, uint48 withdrawableAt);
+```
+
+`withdrawableAt` is `block.timestamp + withdrawalDelay` — the earliest timestamp at which the `minBond` floor no longer applies.
+
+### `WithdrawalCancelled`
+
+```solidity
+event WithdrawalCancelled(address indexed account);
+```
+
+Emitted when a pending withdrawal request is cancelled.
+
+### `LivenessBondSettled`
+
+```solidity
+event LivenessBondSettled(
+    address indexed payer,
+    address indexed payee,
+    uint64 livenessBond,
+    uint64 credited,
+    uint64 slashed
+);
+```
+
+Emitted when a late proof triggers a liveness bond slash.
+
+| Field | Description |
+|---|---|
+| `payer` | The proposer whose bond was debited |
+| `payee` | The prover who receives half the debited amount |
+| `livenessBond` | The configured liveness bond amount (may exceed actual debited if balance was low) |
+| `credited` | Amount transferred to `payee` (half of debited) |
+| `slashed` | Amount burned — sent to `address(0)` (half of debited) |
+
+## Bond lifecycle
+
+```mermaid
+flowchart TD
+    A[deposit / depositTo] --> B[Active: balance >= minBond]
+    B --> C{Want to withdraw?}
+    C -->|Yes| D[requestWithdrawal\nsets withdrawalRequestedAt]
+    D --> E{withdrawalDelay elapsed?}
+    E -->|No| F[Can withdraw excess above minBond only]
+    E -->|Yes| G[Can withdraw any amount]
+    F --> H[withdraw]
+    G --> H
+    H --> I{Full balance withdrawn?}
+    I -->|Yes| J[withdrawal request cleared]
+    I -->|No| B
+    D --> K[cancelWithdrawal]
+    K --> B
+```
+
+A proposer must hold at least `minBond` gwei with no pending withdrawal request to submit a proposal. Attempting to propose with insufficient bond reverts with `InsufficientBond`. Attempting to propose while a withdrawal is pending causes `IProposerChecker` validation to fail.
+
+## Liveness bond slashing
+
+When a proof is submitted after the deadline, the `Inbox` contract calls `LibBonds.settleLivenessBond`:
+
+1. Up to `livenessBond` gwei is debited from the proposer (best-effort if balance is lower).
+2. Half the debited amount is credited to `actualProver`.
+3. Half is burned (credited to `address(0)`).
+
+Slashing only applies when the prover whitelist is **disabled**. When the whitelist is enabled, bond settlement is skipped entirely.

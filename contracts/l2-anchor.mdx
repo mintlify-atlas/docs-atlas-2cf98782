@@ -1,0 +1,238 @@
+---
+title: "L2 Anchor"
+description: "The first transaction in every L2 block, anchoring L1 state roots and maintaining cross-chain continuity."
+---
+
+The `Anchor` contract (also called the L2 anchor) is the Shasta fork implementation of Taiko's L2 anchoring mechanism. The driver inserts a call to `anchorV4` as the very first transaction in every L2 block. This synchronizes L1 checkpoint data (block number, block hash, state root) into L2 storage and maintains an ancestors hash chain for zkVM circuit verification.
+
+<Warning>
+  Only the **golden-touch address** (`0x0000777735367b36bC9B61C50022d9D0700dB4Ec`) may call `anchorV4`. Any other caller reverts with `InvalidSender`. The driver is responsible for submitting this transaction using the golden-touch private key.
+</Warning>
+
+## Interface
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.26;
+
+interface IAnchor {
+    function anchorV4(
+        ProposalParams calldata _proposalParams,
+        BlockParams calldata _blockParams
+    ) external;
+
+    function withdraw(address _token, address _to) external;
+    function getBlockState() external view returns (BlockState memory);
+    function getPreconfMetadata(uint256 _blockNumber)
+        external view returns (PreconfMetadata memory);
+}
+```
+
+## Functions
+
+### `anchorV4`
+
+Processes a block and anchors L1 data into L2 state. Must be the first transaction in every L2 block.
+
+```solidity
+function anchorV4(
+    ProposalParams calldata _proposalParams,
+    BlockParams calldata _blockParams
+) external;
+```
+
+<ParamField path="_proposalParams" type="ProposalParams" required>
+  Proposal-level parameters that apply to all blocks in the proposal batch.
+</ParamField>
+
+<ParamField path="_blockParams" type="BlockParams" required>
+  Block-level parameters specific to the current L2 block.
+</ParamField>
+
+The function performs the following operations in order:
+
+1. **Validates the ancestors hash** — verifies that the stored `ancestorsHash` matches the expected value derived from the previous 255 block hashes, then updates it with the current parent block hash.
+2. **Saves a checkpoint** — if `_blockParams.anchorBlockNumber` is newer than the last anchored L1 block, stores the L1 block number, hash, and state root in the `CheckpointStore`.
+3. **Stores preconf metadata** — saves `submissionWindowEnd` and `rawTxListHash` for the current block number, used later for slashing permissionless preconfer violations.
+4. **Records the parent block hash** — stores `blockhash(block.number - 1)` in the `blockHashes` mapping.
+
+<Note>
+  The gas limit for anchor transactions is enforced at `ANCHOR_GAS_LIMIT = 1,000,000`. The sequencing driver must set this exact gas limit.
+</Note>
+
+### `withdraw`
+
+Withdraws ETH or ERC-20 tokens accumulated from the L2 base fee share. Only callable by the contract owner.
+
+```solidity
+function withdraw(address _token, address _to) external;
+```
+
+<ParamField path="_token" type="address" required>
+  Token address to withdraw. Use `address(0)` to withdraw the contract's full ETH balance.
+</ParamField>
+
+<ParamField path="_to" type="address" required>
+  Recipient address. Must be non-zero.
+</ParamField>
+
+The anchor contract receives a portion of every L2 block's base fee (the share not directed to the block coinbase). The owner can periodically withdraw these funds.
+
+### `getBlockState`
+
+Returns the latest stored `BlockState`, reflecting the most recently anchored L1 block.
+
+```solidity
+function getBlockState() external view returns (BlockState memory);
+```
+
+### `getPreconfMetadata`
+
+Returns the preconfirmation metadata for a given L2 block number.
+
+```solidity
+function getPreconfMetadata(uint256 _blockNumber)
+    external view returns (PreconfMetadata memory);
+```
+
+<ParamField path="_blockNumber" type="uint256" required>
+  L2 block number to query. Reverts with `InvalidBlockNumber` if no metadata exists.
+</ParamField>
+
+## Data structures
+
+### `BlockParams`
+
+Block-level data passed on every `anchorV4` call.
+
+<ResponseField name="anchorBlockNumber" type="uint48">
+  L1 block number to anchor. If greater than the currently stored anchor block number, a new checkpoint is saved. Set to `0` to skip checkpoint updates for this block.
+</ResponseField>
+
+<ResponseField name="anchorBlockHash" type="bytes32">
+  L1 block hash at `anchorBlockNumber`. Stored in the checkpoint.
+</ResponseField>
+
+<ResponseField name="anchorStateRoot" type="bytes32">
+  L1 state root at `anchorBlockNumber`. Stored in the checkpoint for cross-chain Merkle proof verification.
+</ResponseField>
+
+<ResponseField name="rawTxListHash" type="bytes32">
+  Keccak256 hash of the block's unprocessed transaction list. Used for permissionless preconfer slashing. Set to zero for whitelisted preconfirmations.
+</ResponseField>
+
+### `ProposalParams`
+
+Proposal-level data shared across all blocks in a batch.
+
+<ResponseField name="submissionWindowEnd" type="uint48">
+  Timestamp of the end of the preconfirmation submission window for this proposal. Used for slashing. Set to `0` for whitelisted preconfirmations.
+</ResponseField>
+
+### `BlockState`
+
+Stored state updated on every processed block.
+
+<ResponseField name="anchorBlockNumber" type="uint48">
+  L1 block number of the most recently anchored checkpoint.
+</ResponseField>
+
+<ResponseField name="ancestorsHash" type="bytes32">
+  Rolling keccak256 hash over the previous 255 L2 block hashes and the chain ID. Verified by the zkVM circuit to ensure continuity.
+</ResponseField>
+
+### `PreconfMetadata`
+
+Stored per L2 block. Used by the `PreconfSlasherL2` contract to verify and slash misbehaving preconfers.
+
+<ResponseField name="anchorBlockNumber" type="uint48">
+  L1 anchor block number for this L2 block.
+</ResponseField>
+
+<ResponseField name="submissionWindowEnd" type="uint48">
+  End of the preconfirmation submission window for the proposal containing this block.
+</ResponseField>
+
+<ResponseField name="parentSubmissionWindowEnd" type="uint48">
+  Submission window end of the parent block's proposal.
+</ResponseField>
+
+<ResponseField name="rawTxListHash" type="bytes32">
+  Keccak256 hash of this block's raw transaction list.
+</ResponseField>
+
+<ResponseField name="parentRawTxListHash" type="bytes32">
+  Keccak256 hash of the parent block's raw transaction list.
+</ResponseField>
+
+## Events
+
+### `Anchored`
+
+```solidity
+event Anchored(
+    uint48 prevAnchorBlockNumber,
+    uint48 anchorBlockNumber,
+    bytes32 ancestorsHash
+);
+```
+
+Emitted on every successful `anchorV4` call. Contains the previous anchor block number, the new anchor block number, and the updated ancestors hash.
+
+### `Withdrawn`
+
+```solidity
+event Withdrawn(address token, address to, uint256 amount);
+```
+
+Emitted when the owner withdraws accumulated base fee tokens.
+
+## Constants
+
+| Constant | Value | Description |
+|---|---|---|
+| `GOLDEN_TOUCH_ADDRESS` | `0x0000777735367b36bC9B61C50022d9D0700dB4Ec` | The only address permitted to call `anchorV4` |
+| `ANCHOR_GAS_LIMIT` | `1,000,000` | Required gas limit for anchor transactions |
+
+## The golden-touch address
+
+The golden-touch address is a well-known Ethereum address whose private key is embedded in the Taiko node driver. It has no special on-chain privileges beyond being the only authorized `anchorV4` caller. Because all L2 nodes know and enforce this restriction, any block that begins with a transaction not from this address or that does not call `anchorV4` is considered invalid by the derivation pipeline.
+
+<Info>
+  The golden-touch address is known publicly. It cannot hold a meaningful ETH balance on L1 since its private key is not secret. On L2, the driver provides just enough ETH to cover the anchor transaction gas.
+</Info>
+
+## Ancestors hash
+
+The `ancestorsHash` field in `BlockState` is a commitment to the previous 255 L2 block hashes and the L2 chain ID:
+
+```solidity
+bytes32[256] memory inputs;
+inputs[255] = bytes32(block.chainid);
+// inputs[0..254] = ring buffer of previous 255 block hashes
+
+ancestorsHash = keccak256(abi.encodePacked(inputs));
+```
+
+This value is public input to the zkVM circuit. By verifying it on each anchor call, the contract ensures the L2 chain history is consistent with what the prover attested to.
+
+## Checkpoint flow
+
+```mermaid
+sequenceDiagram
+    participant Driver
+    participant Anchor as Anchor (L2)
+    participant CS as CheckpointStore
+
+    Driver->>Anchor: anchorV4(proposalParams, blockParams)
+    Anchor->>Anchor: validate ancestorsHash
+    Anchor->>Anchor: update ancestorsHash
+    alt anchorBlockNumber > stored
+        Anchor->>CS: saveCheckpoint(blockNumber, blockHash, stateRoot)
+    end
+    Anchor->>Anchor: store preconf metadata
+    Anchor->>Anchor: record blockhash(parentNumber)
+    Anchor-->>Driver: emit Anchored
+```
+
+The checkpoint store is shared with the `Inbox` contract's signal service. Once a checkpoint is saved on L2, it can be used to verify Merkle proofs for signals (bridge messages) that were sent on L1 at or before that L1 block.

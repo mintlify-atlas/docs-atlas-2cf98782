@@ -1,0 +1,104 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Taiko Alethia",
+  "projectDescription": "Taiko Alethia is the first based rollup on Ethereum, using a contestable validity proof system with SGX and ZK proofs for trustless L2 block verification.",
+  "theme": "aspen",
+  "primaryColor": "#ec1c9c",
+  "lightColor": "#040404",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Overview",
+        "groups": [
+          {
+            "group": "Introduction",
+            "pages": ["introduction", "architecture"]
+          },
+          {
+            "group": "Protocol Concepts",
+            "pages": [
+              "concepts/based-rollup",
+              "concepts/block-derivation",
+              "concepts/proof-system",
+              "concepts/contestable-validity",
+              "concepts/bridging"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Run a Node",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "node/quickstart",
+              "node/prerequisites",
+              "node/network-reference"
+            ]
+          },
+          {
+            "group": "Client Software",
+            "pages": [
+              "node/driver",
+              "node/proposer",
+              "node/prover"
+            ]
+          },
+          {
+            "group": "Bridge & Services",
+            "pages": [
+              "node/relayer",
+              "node/event-indexer"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Smart Contracts",
+        "groups": [
+          {
+            "group": "Core Contracts",
+            "pages": [
+              "contracts/inbox",
+              "contracts/bond-manager",
+              "contracts/bridge",
+              "contracts/l2-anchor"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "contracts/deploying-protocol",
+              "contracts/contract-addresses"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Based rollup architecture — L1 validators sequence L2 blocks, eliminating a centralized sequencer",
+    "Contestable validity proof system with SGX and ZK multi-proof tiers",
+    "Native Ethereum equivalence (type-1 ZK-EVM) for full EVM compatibility",
+    "Bond-based incentive mechanism for proposers and provers",
+    "Cross-chain bridge with L1/L2 message passing via signal service",
+    "Forced inclusion support to prevent censorship",
+    "Preconfirmation support for faster transaction finality",
+    "Dual client implementations in Go (taiko-client) and Rust (taiko-client-rs)"
+  ],
+  "publicApiSurface": [
+    "IInbox.proposeBlocks(bytes[] calldata _params, bytes[] calldata _txLists)",
+    "IInbox.proveBlocks(uint64[] calldata _proposalIds, bytes[] calldata _transitions, bytes calldata _proof)",
+    "IInbox.finalizeBlocks(uint256 _count)",
+    "IBondManager.depositBond(uint256 _amount)",
+    "IBondManager.withdrawBond(uint256 _amount)",
+    "taiko-client driver — syncs L2 chain state from L1 proposals",
+    "taiko-client proposer — submits L2 block proposals to L1 Inbox",
+    "taiko-client prover — generates and submits proofs for L2 blocks",
+    "relayer processor — relays bridge messages from L1 to L2 and vice versa",
+    "relayer indexer — indexes bridge events from L1/L2 contracts",
+    "eventindexer — indexes Taiko protocol events for querying"
+  ]
+}
